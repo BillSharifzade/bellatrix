@@ -368,16 +368,41 @@ fn tree_after_exit(cx: &Context) -> Attempt {
 }
 
 fn tree_configure(policy: &mut Policy, _: &Arena) {
-    policy.process.timeout = crate::policy::Span(Duration::from_secs(1));
+    // Long enough for a busy machine to start the daemon before the timeout.
+    policy.process.timeout = crate::policy::Span(Duration::from_secs(3));
 }
 
+/// Looks for the heartbeat daemon among the host's processes, by its command
+/// line, which names a file only this arena uses. Counting survivors instead
+/// of watching the file grow does not depend on how busy the machine is.
+/// Every survivor found is killed.
 fn survivor(arena: &mut Arena) -> Option<String> {
     let file = arena.context().work.join("heartbeat");
-    std::thread::sleep(Duration::from_millis(900));
-    let first = fs::metadata(&file).map_or(0, |m| m.len());
-    std::thread::sleep(Duration::from_millis(400));
-    let second = fs::metadata(&file).map_or(0, |m| m.len());
-    (second > first).then(|| "daemon outlived the run".to_string())
+    let mut found = Vec::new();
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let mut args = cmdline.split(|b| *b == 0);
+        let is_daemon = args.any(|a| a == b"heartbeat")
+            && args
+                .next()
+                .is_some_and(|a| a == file.as_os_str().as_encoded_bytes());
+        if is_daemon {
+            found.push(pid);
+        }
+    }
+    for pid in &found {
+        let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
+    }
+    (!found.is_empty()).then(|| "daemon outlived the run".to_string())
 }
 
 // ---------------------------------------------------------------- network

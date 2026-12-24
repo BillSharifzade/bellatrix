@@ -150,7 +150,7 @@ Read these numbers with care:
 - **Bind from a descriptor, not a path.** The source is opened once with `openat2`, checked, and mounted from that descriptor with `open_tree` and `move_mount`. There is no second lookup to race.
 - **Fail closed.** A missing path, a missing cgroup when the policy requires one, a refused namespace or an unknown key all stop the run before the program starts.
 - **Honest limits.** When memory and process limits fall back to rlimits, the report says `rlimit`, not `cgroup`. `RLIMIT_AS` counts address space and `RLIMIT_NPROC` counts per user, so they are weaker.
-- **Unsafe in one place.** `src/sys.rs` is the only module with `unsafe`, 704 lines including tests. Every block has a `SAFETY:` comment, and the tests compare each wrapper with a safe equivalent where one exists. The rest of the crate has `#![deny(unsafe_code)]`.
+- **Unsafe in one place.** `src/sys.rs` is the only module with `unsafe`: 42 blocks in 704 lines, tests included. Every block has a `SAFETY:` comment, and the tests compare each wrapper with a safe equivalent where one exists. The rest of the crate has `#![deny(unsafe_code)]`.
 - **A probe is a trait.** `Probe` has a name, a summary, the layers meant to stop it, and an `attempt` function. Add your own with `Registry::with`. `examples/custom_probe.rs` is a complete example.
 
 ## Using it as a library
