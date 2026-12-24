@@ -109,8 +109,8 @@ fn load_policy(path: Option<&PathBuf>) -> Result<Policy, ExitCode> {
 
 fn human_bytes(n: u64) -> String {
     let n = n as f64;
-    if n >= 1048576.0 {
-        format!("{:.1} MiB", n / 1048576.0)
+    if n >= 1_048_576.0 {
+        format!("{:.1} MiB", n / 1_048_576.0)
     } else {
         format!("{:.0} KiB", n / 1024.0)
     }
@@ -151,13 +151,13 @@ fn summary_line(r: &Report, color: bool) -> String {
 }
 
 fn run_command(
-    policy: Option<PathBuf>,
+    policy: Option<&PathBuf>,
     report: Option<PathBuf>,
     json: bool,
     quiet: bool,
     command: Vec<String>,
 ) -> ExitCode {
-    let policy = match load_policy(policy.as_ref()) {
+    let policy = match load_policy(policy) {
         Ok(p) => p,
         Err(code) => return code,
     };
@@ -294,15 +294,15 @@ fn siege_command(
             {
                 println!("  {}: {}", r.name, r.full.detail);
             }
-            if let Some(p) = json {
-                if let Err(e) = std::fs::write(&p, render::json(&report)) {
-                    eprintln!("bellatrix: cannot write {}: {e}", p.display());
-                }
+            if let Some(p) = json
+                && let Err(e) = std::fs::write(&p, render::json(&report))
+            {
+                eprintln!("bellatrix: cannot write {}: {e}", p.display());
             }
-            if let Some(p) = svg {
-                if let Err(e) = std::fs::write(&p, render::svg(&report)) {
-                    eprintln!("bellatrix: cannot write {}: {e}", p.display());
-                }
+            if let Some(p) = svg
+                && let Err(e) = std::fs::write(&p, render::svg(&report))
+            {
+                eprintln!("bellatrix: cannot write {}: {e}", p.display());
             }
             if report.summary.escaped == 0 && report.summary.errors == 0 {
                 ExitCode::SUCCESS
@@ -326,7 +326,7 @@ fn main() -> ExitCode {
             json,
             quiet,
             command,
-        } => run_command(policy, report, json, quiet, command),
+        } => run_command(policy.as_ref(), report, json, quiet, command),
         Cmd::Explain { policy } => match Policy::load(&policy) {
             Ok(p) => {
                 print!("{}", explain::explain(&p, Some(&policy)));

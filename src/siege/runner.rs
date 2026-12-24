@@ -40,8 +40,10 @@ impl Default for Options {
 /// the arena's directories visible.
 fn base_policy(arena: &Arena) -> Policy {
     let cx = arena.context();
-    let mut p = Policy::default();
-    p.name = Some("siege".into());
+    let mut p = Policy {
+        name: Some("siege".into()),
+        ..Policy::default()
+    };
     p.process.timeout = Span(std::time::Duration::from_secs(10));
     p.filesystem.read = vec![
         cx.exe.parent().map(Into::into).unwrap_or_default(),
@@ -118,8 +120,7 @@ impl Harness<'_> {
         for trial in 0..probe.trials().max(1) {
             let o = self.observe_once(probe, disabled, trial);
             match o.status {
-                Status::Reached => return o,
-                Status::Error => return o,
+                Status::Reached | Status::Error => return o,
                 Status::Blocked => last = o,
             }
         }

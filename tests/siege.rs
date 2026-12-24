@@ -1,4 +1,5 @@
 //! Runs the whole siege against the sandbox and checks what it proves.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[macro_use]
 mod common;
@@ -119,5 +120,5 @@ fn without_controls_nothing_is_called_proven() {
     };
     let report = siege::run(&Registry::builtin(), &opts, |_| {}).expect("siege");
     assert_eq!(report.rows[0].verdict, Verdict::Unproven);
-    assert!(report.rows[0].controls.is_empty());
+    assert_eq!(report.rows[0].controls.len(), 0);
 }

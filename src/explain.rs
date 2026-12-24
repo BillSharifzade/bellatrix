@@ -217,9 +217,27 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
         Profile::Strict => "strict: no sockets and no new processes, threads only",
     };
     let _ = writeln!(s, "  {} allowed by name ({profile}).", allowed.len());
+    // Only what is really refused under this policy: `allow` or `exec_writable`
+    // can lift some of these.
+    let notable = [
+        ("mount", "mount"),
+        ("ptrace", "ptrace"),
+        ("bpf", "bpf"),
+        ("io_uring_setup", "io_uring"),
+        ("keyctl", "keyctl"),
+        ("unshare", "namespace changes"),
+        ("init_module", "module loading"),
+        ("memfd_create", "memfd_create"),
+    ];
+    let refused: Vec<&str> = notable
+        .iter()
+        .filter(|(syscall, _)| !allowed.contains(syscall))
+        .map(|(_, label)| *label)
+        .collect();
     let _ = writeln!(
         s,
-        "  Refused: mount, ptrace, bpf, io_uring, keyctl, namespace changes, module loading, memfd_create, 32-bit and x32 entry."
+        "  Refused: {}, 32-bit and x32 entry.",
+        refused.join(", ")
     );
     let how = match policy.seccomp.on_violation {
         Violation::Errno => "A refused call returns EPERM.",

@@ -1,4 +1,5 @@
 //! End-to-end tests of the sandbox through the library and the binary.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[macro_use]
 mod common;
@@ -395,4 +396,39 @@ fn cli_explain_describes_the_init_template() {
     ] {
         assert!(text.contains(needle), "missing {needle}:\n{text}");
     }
+}
+
+#[test]
+fn the_example_policies_parse_and_explain() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/policies");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "toml") {
+            let out = cli(&["explain", path.to_str().unwrap()]);
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2, "found {seen} example policies");
+}
+
+#[test]
+fn explain_lists_only_what_is_refused() {
+    let dir = temp("explain-memfd");
+    let file = dir.join("p.toml");
+    std::fs::write(&file, "[filesystem]\nexec_writable = true\n").unwrap();
+    let out = cli(&["explain", file.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let refused = text
+        .lines()
+        .find(|l| l.contains("Refused:"))
+        .expect("a Refused line");
+    assert!(!refused.contains("memfd_create"), "{refused}");
+    assert!(refused.contains("ptrace"), "{refused}");
 }

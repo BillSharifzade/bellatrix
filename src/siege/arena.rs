@@ -142,7 +142,7 @@ impl Arena {
             let (work, ro, bin) = (mk("work")?, mk("ro")?, mk("bin")?);
             let token = format!(
                 "BELLATRIX-DECOY-{:x}",
-                std::process::id() as u64 * 0x9E37_79B9 ^ nanos()
+                (u64::from(std::process::id()) * 0x9E37_79B9) ^ nanos()
             );
             let secret = dir.join("secret.txt");
             fs::write(&secret, &token)?;

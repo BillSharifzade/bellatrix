@@ -178,7 +178,7 @@ pub fn sweep(parent: &Path) {
     };
     let me = std::process::id();
     let mut mine: HashSet<String> = HashSet::new();
-    live(|set| mine = set.clone());
+    live(|set| mine.clone_from(set));
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(pid) = name

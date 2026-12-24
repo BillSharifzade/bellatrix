@@ -91,7 +91,7 @@ impl fmt::Display for Size {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let n = self.0;
         for (shift, unit) in [(40, "T"), (30, "G"), (20, "M"), (10, "K")] {
-            if n >= (1 << shift) && n % (1 << shift) == 0 {
+            if n >= (1 << shift) && n.is_multiple_of(1 << shift) {
                 return write!(f, "{}{unit}", n >> shift);
             }
         }
@@ -162,11 +162,11 @@ impl FromStr for Span {
 impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ms = self.0.as_millis();
-        if ms % 3_600_000 == 0 && ms > 0 {
+        if ms.is_multiple_of(3_600_000) && ms > 0 {
             write!(f, "{}h", ms / 3_600_000)
-        } else if ms % 60_000 == 0 && ms > 0 {
+        } else if ms.is_multiple_of(60_000) && ms > 0 {
             write!(f, "{}m", ms / 60_000)
-        } else if ms % 1000 == 0 {
+        } else if ms.is_multiple_of(1000) {
             write!(f, "{}s", ms / 1000)
         } else {
             write!(f, "{ms}ms")
@@ -495,7 +495,7 @@ impl Policy {
         if l.pids.is_some_and(|n| n == 0 || n > 4_000_000) {
             return Err(invalid("limits.pids", "between 1 and 4000000"));
         }
-        if l.open_files.is_some_and(|n| n < 8 || n > 4_000_000) {
+        if l.open_files.is_some_and(|n| !(8..=4_000_000).contains(&n)) {
             return Err(invalid("limits.open_files", "between 8 and 4000000"));
         }
         if l.cpu_time.is_some_and(|t| t.0.as_secs() == 0) {
@@ -681,7 +681,7 @@ cgroup = true
 
         #[test]
         fn accepted_paths_are_absolute_and_clean(path in "[ -~]{0,40}") {
-            let text = format!("[filesystem]\nread = [{}]", toml::Value::String(path).to_string());
+            let text = format!("[filesystem]\nread = [{}]", toml::Value::String(path));
             if let Ok(p) = Policy::parse(&text) {
                 for r in &p.filesystem.read {
                     prop_assert!(r.is_absolute());

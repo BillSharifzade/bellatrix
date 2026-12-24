@@ -482,7 +482,7 @@ pub fn probe_x32_getpid() -> io::Result<i64> {
     // SAFETY: `getpid` takes no arguments and touches no memory. Under a
     // seccomp filter that kills x32 entry the process dies instead of
     // returning, which is the behaviour the probe looks for.
-    cvt(unsafe { libc::syscall(X32_BIT | libc::SYS_getpid) }).map(i64::from)
+    cvt(unsafe { libc::syscall(X32_BIT | libc::SYS_getpid) })
 }
 
 /// Calls `getpid` through the 32-bit `int 0x80` entry.
@@ -518,7 +518,6 @@ pub fn probe_keyctl_session() -> io::Result<i64> {
             0,
         )
     })
-    .map(i64::from)
 }
 
 /// Calls `io_uring_setup` with a zeroed parameter block and closes the ring.

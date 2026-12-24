@@ -259,7 +259,7 @@ mod tests {
                 4 => arch,
                 16..=63 => {
                     let i = ((k - 16) / 8) as usize;
-                    if (k - 16) % 8 == 0 {
+                    if (k - 16).is_multiple_of(8) {
                         args[i] as u32
                     } else {
                         (args[i] >> 32) as u32

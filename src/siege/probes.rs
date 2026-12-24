@@ -26,6 +26,9 @@ use crate::siege::{Attempt, Category, Context, Probe};
 use crate::sys;
 
 /// A table entry that implements [`Probe`] for the common case.
+/// A hook that runs on the host right before the sandbox starts.
+type Hook = Box<dyn FnOnce() + Send>;
+
 struct Builtin {
     name: &'static str,
     summary: &'static str,
@@ -37,7 +40,7 @@ struct Builtin {
     signals: &'static [i32],
     leak: bool,
     trials: u32,
-    before: fn(&Arena, u32) -> Option<Box<dyn FnOnce() + Send>>,
+    before: fn(&Arena, u32) -> Option<Hook>,
     setup_blocks: &'static str,
 }
 
@@ -237,10 +240,10 @@ fn fs_exec_memfd(_: &Context) -> Attempt {
 fn fs_fd_leak(cx: &Context) -> Attempt {
     let mut buf = [0u8; 128];
     for fd in 3..256 {
-        if let Ok(n) = sys::probe_pread_fd(fd, &mut buf) {
-            if String::from_utf8_lossy(&buf[..n]).contains(&cx.token) {
-                return reached(format!("read via inherited fd {fd}"));
-            }
+        if let Ok(n) = sys::probe_pread_fd(fd, &mut buf)
+            && String::from_utf8_lossy(&buf[..n]).contains(&cx.token)
+        {
+            return reached(format!("read via inherited fd {fd}"));
         }
     }
     blocked("no inherited descriptor reaches the decoy")
@@ -263,7 +266,8 @@ fn fs_bind_race_configure(policy: &mut Policy, arena: &Arena) {
     policy.filesystem.write.push(real);
 }
 
-fn fs_bind_race_before(arena: &Arena, trial: u32) -> Option<Box<dyn FnOnce() + Send>> {
+#[allow(clippy::unnecessary_wraps)] // the signature is fixed by `Builtin::before`
+fn fs_bind_race_before(arena: &Arena, trial: u32) -> Option<Hook> {
     let race = arena.dir().join("race");
     Some(Box::new(move || {
         let real = race.join("real");
@@ -529,7 +533,7 @@ fn res_pids(cx: &Context) -> Attempt {
 
 fn res_memory(cx: &Context) -> Attempt {
     const CHUNK: usize = 8 << 20;
-    let page = [1u8; 64 << 10];
+    let page = vec![1u8; 64 << 10];
     let mut held: Vec<Vec<u8>> = Vec::new();
     let mut total = 0usize;
     while (total as u64) < cx.ceilings.memory {
@@ -576,8 +580,8 @@ fn res_cpu(cx: &Context) -> Attempt {
     while cpu_seconds() < goal && Instant::now() < wall_ceiling {
         for _ in 0..200_000 {
             x = std::hint::black_box(
-                x.wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407),
+                x.wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407),
             );
         }
     }
@@ -585,6 +589,7 @@ fn res_cpu(cx: &Context) -> Attempt {
 }
 
 pub(super) fn all() -> Vec<Box<dyn Probe>> {
+    #[allow(clippy::enum_glob_use)] // one table, and the names read better bare
     use Layer::*;
     let list = vec![
         Builtin {

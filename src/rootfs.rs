@@ -229,7 +229,7 @@ pub fn open_source(bind: &Bind, check: bool) -> Result<OwnedFd, SetupError> {
     Ok(fd)
 }
 
-fn attach(src: OwnedFd, target: &Path, attrs: u64, layer: Layer) -> Result<(), SetupError> {
+fn attach(src: &OwnedFd, target: &Path, attrs: u64, layer: Layer) -> Result<(), SetupError> {
     let tree = sys::open_tree_clone(src.as_fd()).map_err(io_err(layer))?;
     sys::mount_setattr_recursive(tree.as_fd(), attrs).map_err(io_err(layer))?;
     sys::move_mount(tree.as_fd(), target)
@@ -299,7 +299,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
             attrs |= sys::MOUNT_ATTR_NOEXEC;
         }
         let src = open_source(bind, !off(Layer::BindCheck))?;
-        attach(src, &target, attrs, Layer::MountNs)?;
+        attach(&src, &target, attrs, Layer::MountNs)?;
     }
     for alias in &input.layout.aliases {
         let link = rooted(&alias.link);
@@ -336,7 +336,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
         let src = sys::open_path_no_symlinks(&Path::new("/dev").join(name))
             .map_err(io_err(Layer::MountNs))?;
         attach(
-            src,
+            &src,
             &target,
             sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NOEXEC,
             Layer::MountNs,
@@ -380,7 +380,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
             let src = sys::open_path_no_symlinks(Path::new("/proc"))
                 .map_err(io_err(Layer::ProcSubset))?;
             attach(
-                src,
+                &src,
                 &proc,
                 sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NOEXEC,
                 Layer::ProcSubset,
@@ -505,5 +505,82 @@ mod tests {
                 .any(|r| r.grant == Grant::Write { exec: false })
         );
         assert!(!rules.iter().any(|r| r.grant == Grant::Write { exec: true }));
+    }
+    /// One thread swaps the bind source between the real directory, a symlink
+    /// to a decoy and a different directory while another opens it with the
+    /// check on. Whatever the timing, a descriptor that comes back must be the
+    /// recorded inode.
+    #[test]
+    fn a_swapped_bind_source_never_yields_the_wrong_directory() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = temp("race");
+        let path = base.join("src");
+        let decoy = base.join("decoy");
+        let other = base.join("other");
+        fs::create_dir_all(&path).unwrap();
+        fs::create_dir_all(&decoy).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let real = fs::metadata(&path).unwrap();
+        let bind = Bind {
+            path: path.clone(),
+            dev: real.dev(),
+            ino: real.ino(),
+            is_dir: true,
+            writable: false,
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let (stop, path, decoy, other) =
+                (stop.clone(), path.clone(), decoy.clone(), other.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    // Rename the real directory away and put something else in its place.
+                    let held = path.with_extension("held");
+                    if fs::rename(&path, &held).is_err() {
+                        continue;
+                    }
+                    if n.is_multiple_of(2) {
+                        let _ = symlink(&decoy, &path);
+                    } else {
+                        let _ = fs::rename(&other, &path);
+                    }
+                    std::thread::yield_now();
+                    let _ = fs::remove_file(&path);
+                    if !n.is_multiple_of(2) {
+                        let _ = fs::rename(&path, &other);
+                    }
+                    let _ = fs::rename(&held, &path);
+                    n += 1;
+                }
+            })
+        };
+
+        let (mut accepted, mut refused) = (0u32, 0u32);
+        for _ in 0..4000 {
+            match open_source(&bind, true) {
+                Ok(fd) => {
+                    let m = fs::File::from(fd).metadata().unwrap();
+                    assert_eq!(
+                        (m.dev(), m.ino()),
+                        (bind.dev, bind.ino),
+                        "got a different directory"
+                    );
+                    accepted += 1;
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        // The test is only meaningful if the swapper interfered at least once.
+        assert!(accepted > 0, "never accepted ({refused} refused)");
+        assert!(
+            refused > 0,
+            "the swapper never got in the way ({accepted} accepted)"
+        );
     }
 }
