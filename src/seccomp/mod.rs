@@ -1,0 +1,417 @@
+//! The seccomp allowlist, compiled to classic BPF.
+//!
+//! The filter is built in safe code and loaded by [`crate::sys::seccomp_install`].
+//! Its shape, in order:
+//!
+//! 1. any architecture other than x86_64 (this includes the 32-bit `int 0x80`
+//!    entry) kills the process;
+//! 2. any syscall number with bit 30 set (the x32 ABI) kills the process;
+//! 3. a few syscalls get argument checks: `clone`, `clone3`, `socket`, `ioctl`;
+//! 4. every allowed syscall number returns ALLOW;
+//! 5. everything else gets the policy's violation action.
+
+mod tables;
+
+use std::collections::BTreeSet;
+
+use libc::sock_filter;
+
+use crate::policy::{Profile, Seccomp, Violation};
+use tables::{BASE, EXTRA, FORKS, NET, SPECIAL};
+
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const X32_BIT: u32 = 0x4000_0000;
+
+const RET_KILL_PROCESS: u32 = 0x8000_0000;
+const RET_ERRNO: u32 = 0x0005_0000;
+const RET_ALLOW: u32 = 0x7fff_0000;
+
+const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_JEQ_K: u16 = 0x15;
+const BPF_JGE_K: u16 = 0x35;
+const BPF_JSET_K: u16 = 0x45;
+const BPF_JA: u16 = 0x05;
+const BPF_RET_K: u16 = 0x06;
+
+const OFF_NR: u32 = 0;
+const OFF_ARCH: u32 = 4;
+const fn off_arg_lo(i: u32) -> u32 {
+    16 + 8 * i
+}
+
+const CLONE_THREAD: u32 = 0x0001_0000;
+/// `CLONE_NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET | NEWTIME`.
+const CLONE_NS_MASK: u32 = 0x7e02_0080;
+const AF_UNIX: u32 = 1;
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 10;
+const TIOCSTI: u32 = 0x5412;
+const TIOCLINUX: u32 = 0x541c;
+const TIOCCONS: u32 = 0x541d;
+/// Syscalls checked per chunk; keeps every conditional jump under 255.
+const CHUNK: usize = 100;
+
+fn stmt(code: u16, k: u32) -> sock_filter {
+    sock_filter { code, jt: 0, jf: 0, k }
+}
+
+fn jump(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
+    sock_filter { code, jt, jf, k }
+}
+
+/// A compiled filter.
+#[derive(Debug, Clone)]
+pub struct Program {
+    insns: Vec<sock_filter>,
+    allowed: usize,
+}
+
+impl Program {
+    /// The instructions, ready for [`crate::sys::seccomp_install`].
+    pub fn instructions(&self) -> &[sock_filter] {
+        &self.insns
+    }
+
+    /// How many syscalls the filter allows without argument checks.
+    pub fn allowed_count(&self) -> usize {
+        self.allowed
+    }
+}
+
+/// Looks up a syscall by name. Includes syscalls that no profile allows, so
+/// that a policy can name them in `allow`.
+pub fn syscall_number(name: &str) -> Option<i64> {
+    [BASE, NET, FORKS, SPECIAL, EXTRA]
+        .into_iter()
+        .flatten()
+        .find(|(n, _)| *n == name)
+        .map(|(_, nr)| *nr)
+}
+
+/// The names the policy allows without argument checks.
+pub fn allowed_names(policy: &Seccomp) -> BTreeSet<&'static str> {
+    let mut set: BTreeSet<&'static str> = BASE.iter().map(|(n, _)| *n).collect();
+    if policy.profile == Profile::Standard {
+        set.extend(NET.iter().chain(FORKS).map(|(n, _)| *n));
+    }
+    for name in &policy.allow {
+        if let Some((n, _)) = [BASE, NET, FORKS, SPECIAL, EXTRA]
+            .into_iter()
+            .flatten()
+            .find(|(n, _)| n == name)
+        {
+            set.insert(n);
+        }
+    }
+    for name in &policy.deny {
+        set.remove(name.as_str());
+    }
+    set
+}
+
+/// Compiles the policy to a BPF program.
+pub fn compile(policy: &Seccomp) -> Program {
+    let names = allowed_names(policy);
+    let denied = |n: &str| policy.deny.iter().any(|d| d == n);
+    let default_ret = match policy.on_violation {
+        Violation::Errno => RET_ERRNO | libc::EPERM as u32,
+        Violation::Kill => RET_KILL_PROCESS,
+    };
+
+    let mut nrs: Vec<u32> = [BASE, NET, FORKS, EXTRA]
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| names.contains(n))
+        .filter_map(|(_, nr)| u32::try_from(*nr).ok())
+        .collect();
+    nrs.sort_unstable();
+    nrs.dedup();
+    // Special syscalls are handled by their own blocks, never by the lists.
+    let nr_of = |name: &str| SPECIAL.iter().find(|(n, _)| *n == name).map_or(0, |(_, nr)| *nr as u32);
+    let special_nrs = [nr_of("clone"), nr_of("clone3"), nr_of("socket")];
+    nrs.retain(|nr| !special_nrs.contains(nr));
+
+    let mut p: Vec<sock_filter> = vec![
+        stmt(BPF_LD_W_ABS, OFF_ARCH),
+        jump(BPF_JEQ_K, AUDIT_ARCH_X86_64, 1, 0),
+        stmt(BPF_RET_K, RET_KILL_PROCESS),
+        stmt(BPF_LD_W_ABS, OFF_NR),
+        jump(BPF_JGE_K, X32_BIT, 0, 1),
+        stmt(BPF_RET_K, RET_KILL_PROCESS),
+    ];
+
+    // clone: refuse namespace flags; in the strict profile require a thread.
+    if !denied("clone") {
+        let mut body = vec![
+            stmt(BPF_LD_W_ABS, off_arg_lo(0)),
+            jump(BPF_JSET_K, CLONE_NS_MASK, 1, 0),
+            stmt(BPF_RET_K, RET_ALLOW),
+            stmt(BPF_RET_K, default_ret),
+        ];
+        if policy.profile == Profile::Strict {
+            body = vec![
+                stmt(BPF_LD_W_ABS, off_arg_lo(0)),
+                jump(BPF_JSET_K, CLONE_NS_MASK, 2, 0),
+                jump(BPF_JSET_K, CLONE_THREAD, 0, 1),
+                stmt(BPF_RET_K, RET_ALLOW),
+                stmt(BPF_RET_K, default_ret),
+            ];
+        }
+        push_block(&mut p, nr_of("clone"), &body);
+    }
+    // clone3 takes its flags through a pointer the filter cannot read. ENOSYS
+    // makes libc fall back to `clone`, which the filter can check.
+    push_block(&mut p, nr_of("clone3"), &[stmt(BPF_RET_K, RET_ERRNO | libc::ENOSYS as u32)]);
+    // socket: local and IP sockets only; the strict profile has none.
+    let socket_wanted = policy.profile == Profile::Standard
+        || policy.allow.iter().any(|a| a == "socket");
+    if socket_wanted && !denied("socket") {
+        push_block(
+            &mut p,
+            nr_of("socket"),
+            &[
+                stmt(BPF_LD_W_ABS, off_arg_lo(0)),
+                jump(BPF_JEQ_K, AF_UNIX, 3, 0),
+                jump(BPF_JEQ_K, AF_INET, 2, 0),
+                jump(BPF_JEQ_K, AF_INET6, 1, 0),
+                stmt(BPF_RET_K, default_ret),
+                stmt(BPF_RET_K, RET_ALLOW),
+            ],
+        );
+    }
+    // ioctl: no terminal input injection.
+    if let Some(nr) = nrs.iter().copied().find(|nr| i64::from(*nr) == libc::SYS_ioctl) {
+        push_block(
+            &mut p,
+            nr,
+            &[
+                stmt(BPF_LD_W_ABS, off_arg_lo(1)),
+                jump(BPF_JEQ_K, TIOCSTI, 3, 0),
+                jump(BPF_JEQ_K, TIOCLINUX, 2, 0),
+                jump(BPF_JEQ_K, TIOCCONS, 1, 0),
+                stmt(BPF_RET_K, RET_ALLOW),
+                stmt(BPF_RET_K, default_ret),
+            ],
+        );
+        nrs.retain(|n| i64::from(*n) != libc::SYS_ioctl);
+    }
+
+    let allowed = nrs.len();
+    for chunk in nrs.chunks(CHUNK) {
+        let len = chunk.len();
+        for (i, nr) in chunk.iter().enumerate() {
+            // `len - i` lands on the chunk's ALLOW (len + 1 slots ahead of the first check).
+            let jt = u8::try_from(len - i).unwrap_or(u8::MAX);
+            p.push(jump(BPF_JEQ_K, *nr, jt, 0));
+        }
+        p.push(stmt(BPF_JA, 1));
+        p.push(stmt(BPF_RET_K, RET_ALLOW));
+    }
+    p.push(stmt(BPF_RET_K, default_ret));
+    Program { insns: p, allowed }
+}
+
+/// Appends `if nr == syscall { body }`. Every body ends in a return on every
+/// path, and a block that does not match never runs its load, so the
+/// accumulator still holds the syscall number for whatever follows.
+fn push_block(p: &mut Vec<sock_filter>, nr: u32, body: &[sock_filter]) {
+    let skip = u8::try_from(body.len()).unwrap_or(u8::MAX);
+    p.push(jump(BPF_JEQ_K, nr, 0, skip));
+    p.extend_from_slice(body);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A just-enough classic BPF interpreter for the instructions above.
+    fn run(prog: &[sock_filter], arch: u32, nr: u32, args: [u64; 6]) -> u32 {
+        let load = |k: u32| -> u32 {
+            match k {
+                0 => nr,
+                4 => arch,
+                16..=63 => {
+                    let i = ((k - 16) / 8) as usize;
+                    if (k - 16) % 8 == 0 { args[i] as u32 } else { (args[i] >> 32) as u32 }
+                }
+                _ => panic!("load at {k}"),
+            }
+        };
+        let (mut a, mut pc) = (0u32, 0usize);
+        loop {
+            let i = prog[pc];
+            pc += 1;
+            match i.code {
+                BPF_LD_W_ABS => a = load(i.k),
+                BPF_RET_K => return i.k,
+                BPF_JA => pc += i.k as usize,
+                BPF_JEQ_K => pc += usize::from(if a == i.k { i.jt } else { i.jf }),
+                BPF_JGE_K => pc += usize::from(if a >= i.k { i.jt } else { i.jf }),
+                BPF_JSET_K => pc += usize::from(if a & i.k != 0 { i.jt } else { i.jf }),
+                c => panic!("opcode {c:#x}"),
+            }
+        }
+    }
+
+    fn verdict(p: &Program, nr: i64, args: [u64; 6]) -> u32 {
+        run(p.instructions(), AUDIT_ARCH_X86_64, nr as u32, args)
+    }
+
+    const EPERM_RET: u32 = RET_ERRNO | 1;
+
+    #[test]
+    fn allows_the_basics_and_denies_the_dangerous() {
+        let p = compile(&Seccomp::default());
+        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat, libc::SYS_futex, libc::SYS_execve] {
+            assert_eq!(verdict(&p, nr, [0; 6]), RET_ALLOW, "nr {nr}");
+        }
+        for nr in [
+            libc::SYS_ptrace,
+            libc::SYS_mount,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            libc::SYS_bpf,
+            libc::SYS_io_uring_setup,
+            libc::SYS_keyctl,
+            libc::SYS_chroot,
+            libc::SYS_pivot_root,
+            libc::SYS_kexec_load,
+            libc::SYS_open_tree,
+        ] {
+            assert_eq!(verdict(&p, nr, [0; 6]), EPERM_RET, "nr {nr}");
+        }
+    }
+
+    #[test]
+    fn foreign_architectures_and_x32_are_killed() {
+        let p = compile(&Seccomp::default());
+        // i386 and aarch64 audit arch values.
+        for arch in [0x4000_0003u32, 0xC000_00B7, 0, u32::MAX] {
+            assert_eq!(run(p.instructions(), arch, libc::SYS_getpid as u32, [0; 6]), RET_KILL_PROCESS);
+        }
+        for nr in [X32_BIT | libc::SYS_getpid as u32, X32_BIT, u32::MAX, X32_BIT | 512] {
+            assert_eq!(run(p.instructions(), AUDIT_ARCH_X86_64, nr, [0; 6]), RET_KILL_PROCESS, "{nr:#x}");
+        }
+    }
+
+    #[test]
+    fn clone_refuses_namespaces_even_with_high_bits_set() {
+        let p = compile(&Seccomp::default());
+        let plain = 0x0000_0011u64 | 0x0100_0000; // SIGCHLD | CLONE_SETTLS-ish
+        assert_eq!(verdict(&p, libc::SYS_clone, [plain, 0, 0, 0, 0, 0]), RET_ALLOW);
+        for flag in [0x1000_0000u64, 0x2000_0000, 0x4000_0000, 0x0002_0000, 0x0400_0000, 0x0800_0000, 0x0200_0000] {
+            assert_eq!(verdict(&p, libc::SYS_clone, [plain | flag, 0, 0, 0, 0, 0]), EPERM_RET, "{flag:#x}");
+            // Bits above 32 do not hide the low-word flags.
+            assert_eq!(verdict(&p, libc::SYS_clone, [(7 << 32) | plain | flag, 0, 0, 0, 0, 0]), EPERM_RET);
+        }
+        assert_eq!(verdict(&p, libc::SYS_clone3, [0; 6]), RET_ERRNO | libc::ENOSYS as u32);
+    }
+
+    #[test]
+    fn socket_domains_are_limited() {
+        let p = compile(&Seccomp::default());
+        for ok in [1u64, 2, 10] {
+            assert_eq!(verdict(&p, libc::SYS_socket, [ok, 1, 0, 0, 0, 0]), RET_ALLOW);
+        }
+        for bad in [16u64, 17, 40, 3, 0] {
+            assert_eq!(verdict(&p, libc::SYS_socket, [bad, 3, 0, 0, 0, 0]), EPERM_RET, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ioctl_blocks_terminal_injection_only() {
+        let p = compile(&Seccomp::default());
+        assert_eq!(verdict(&p, libc::SYS_ioctl, [0, 0x5413, 0, 0, 0, 0]), RET_ALLOW); // TIOCGWINSZ
+        for cmd in [TIOCSTI, TIOCLINUX, TIOCCONS] {
+            assert_eq!(verdict(&p, libc::SYS_ioctl, [0, u64::from(cmd), 0, 0, 0, 0]), EPERM_RET);
+        }
+    }
+
+    #[test]
+    fn strict_has_no_sockets_and_no_processes() {
+        let p = compile(&Seccomp { profile: Profile::Strict, ..Seccomp::default() });
+        assert_eq!(verdict(&p, libc::SYS_socket, [1, 1, 0, 0, 0, 0]), EPERM_RET);
+        assert_eq!(verdict(&p, libc::SYS_connect, [0; 6]), EPERM_RET);
+        assert_eq!(verdict(&p, libc::SYS_fork, [0; 6]), EPERM_RET);
+        assert_eq!(verdict(&p, libc::SYS_clone, [0x11, 0, 0, 0, 0, 0]), EPERM_RET);
+        let thread = 0x0001_0000 | 0x100 | 0x200 | 0x400 | 0x800;
+        assert_eq!(verdict(&p, libc::SYS_clone, [thread, 0, 0, 0, 0, 0]), RET_ALLOW);
+        assert_eq!(verdict(&p, libc::SYS_clone, [thread | 0x4000_0000, 0, 0, 0, 0, 0]), EPERM_RET);
+    }
+
+    #[test]
+    fn allow_and_deny_lists_apply() {
+        let p = compile(&Seccomp {
+            allow: vec!["ptrace".into()],
+            deny: vec!["uname".into(), "socket".into()],
+            on_violation: Violation::Kill,
+            ..Seccomp::default()
+        });
+        assert_eq!(verdict(&p, libc::SYS_ptrace, [0; 6]), RET_ALLOW);
+        assert_eq!(verdict(&p, libc::SYS_uname, [0; 6]), RET_KILL_PROCESS);
+        assert_eq!(verdict(&p, libc::SYS_socket, [1, 0, 0, 0, 0, 0]), RET_KILL_PROCESS);
+        assert_eq!(verdict(&p, libc::SYS_mount, [0; 6]), RET_KILL_PROCESS);
+    }
+
+    #[test]
+    fn every_jump_stays_inside_the_program() {
+        for profile in [Profile::Standard, Profile::Strict] {
+            let p = compile(&Seccomp { profile, ..Seccomp::default() });
+            let n = p.instructions().len();
+            assert!(n < 4096);
+            for (i, ins) in p.instructions().iter().enumerate() {
+                match ins.code {
+                    BPF_JA => assert!(i + 1 + ins.k as usize <= n),
+                    BPF_JEQ_K | BPF_JGE_K | BPF_JSET_K => {
+                        assert!(i + 1 + usize::from(ins.jt) < n);
+                        assert!(i + 1 + usize::from(ins.jf) < n);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(matches!(p.instructions().last().map(|l| l.code), Some(BPF_RET_K)));
+        }
+    }
+
+    #[test]
+    fn names_resolve() {
+        assert_eq!(syscall_number("read"), Some(libc::SYS_read));
+        assert_eq!(syscall_number("ptrace"), Some(libc::SYS_ptrace));
+        assert_eq!(syscall_number("nope"), None);
+    }
+
+    proptest! {
+        /// For every syscall number, the filter agrees with a plain set lookup.
+        #[test]
+        fn matches_the_allowlist_for_all_numbers(nr in 0u32..1200, strict in any::<bool>()) {
+            let policy = Seccomp {
+                profile: if strict { Profile::Strict } else { Profile::Standard },
+                ..Seccomp::default()
+            };
+            let p = compile(&policy);
+            let names = allowed_names(&policy);
+            let known: std::collections::HashMap<u32, &str> = [BASE, NET, FORKS, SPECIAL, EXTRA]
+                .into_iter().flatten().map(|(n, nr)| (*nr as u32, *n)).collect();
+            let got = run(p.instructions(), AUDIT_ARCH_X86_64, nr, [0; 6]);
+            let special = [libc::SYS_clone, libc::SYS_clone3, libc::SYS_socket, libc::SYS_ioctl];
+            if !special.contains(&i64::from(nr)) {
+                let expect = match known.get(&nr) {
+                    Some(n) if names.contains(n) => RET_ALLOW,
+                    _ => EPERM_RET,
+                };
+                prop_assert_eq!(got, expect);
+            }
+        }
+
+        #[test]
+        fn x32_and_foreign_arch_always_die(nr in any::<u32>(), arch in any::<u32>(), a0 in any::<u64>()) {
+            let p = compile(&Seccomp::default());
+            let got = run(p.instructions(), arch, nr, [a0; 6]);
+            if arch != AUDIT_ARCH_X86_64 || nr >= X32_BIT {
+                prop_assert_eq!(got, RET_KILL_PROCESS);
+            }
+        }
+    }
+}

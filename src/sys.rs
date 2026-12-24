@@ -1,0 +1,554 @@
+//! The only module in the crate that contains `unsafe` code.
+//!
+//! Everything here is a thin wrapper over one kernel interface. Each wrapper
+//! takes safe Rust types, and each `unsafe` block carries a `SAFETY:` comment
+//! that says why the call is sound. The rest of the crate is compiled with
+//! `#![deny(unsafe_code)]`, so no other module can add `unsafe` without
+//! changing that attribute.
+//!
+//! The unsafe operations fall in four groups:
+//!
+//! * process control: `fork` in a single-threaded helper, `pre_exec` fd setup;
+//! * kernel interfaces with no safe wrapper: Landlock, seccomp, the new mount
+//!   API, `openat2`, `close_range`, capability sets, loopback bring-up;
+//! * raw syscall entries used by the siege probes: x32, `int 0x80`, keyctl,
+//!   io_uring and SysV message queues;
+//! * nothing else.
+
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+
+fn cvt(ret: libc::c_long) -> io::Result<libc::c_long> {
+    if ret == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+fn cstr(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+}
+
+// ---------------------------------------------------------------- processes
+
+/// Result of [`fork`].
+pub enum Fork {
+    /// In the parent, with the child's pid.
+    Parent(i32),
+    /// In the child.
+    Child,
+}
+
+/// Forks the calling process.
+///
+/// Only the single-threaded helper process calls this. The function checks
+/// that the process really has one thread and refuses otherwise, so the
+/// child cannot inherit a lock held by a thread that does not exist.
+pub fn fork() -> io::Result<Fork> {
+    let threads = std::fs::read_dir("/proc/self/task")?.count();
+    if threads != 1 {
+        return Err(io::Error::other(format!(
+            "refusing to fork a process with {threads} threads"
+        )));
+    }
+    // SAFETY: the process is single-threaded (checked above), so no other
+    // thread can hold a lock or be in the middle of an allocation that the
+    // child would inherit in a broken state. The child continues running
+    // ordinary Rust code, which is sound for a single-threaded process.
+    let pid = unsafe { libc::fork() };
+    match pid {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Ok(Fork::Child),
+        p => Ok(Fork::Parent(p)),
+    }
+}
+
+/// Makes `cmd` hand the given descriptors to the child at fixed numbers.
+///
+/// Each pair is `(source, target)`. Sources must stay open until `spawn`
+/// returns and must not equal any target.
+pub fn inherit_fds(cmd: &mut Command, map: Vec<(RawFd, RawFd)>) {
+    // SAFETY: the closure runs between fork and exec. It calls only `dup2`,
+    // which is async-signal-safe, and reads a captured `Vec` that is not
+    // modified. It allocates nothing and takes no locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            for &(src, dst) in &map {
+                if libc::dup2(src, dst) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Takes ownership of a descriptor the parent process passed in at a fixed
+/// number. Fails if the number is not open.
+pub fn take_inherited_fd(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `fcntl(F_GETFD)` only inspects a descriptor number.
+    cvt(libc::c_long::from(unsafe { libc::fcntl(fd, libc::F_GETFD) }))?;
+    // SAFETY: the descriptor is open (checked above). The parent placed it at
+    // this number for this process alone, and the helper calls this once per
+    // number, so no other owner will close it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Duplicates `fd` to the lowest free number that is at least `min`, with
+/// close-on-exec set.
+pub fn dup_at_least(fd: BorrowedFd<'_>, min: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` only reads the descriptor number.
+    let new = cvt(libc::c_long::from(unsafe {
+        libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min)
+    }))?;
+    let new = RawFd::try_from(new).map_err(|_| io::Error::other("bad fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// Closes every descriptor numbered `first` or higher.
+pub fn close_from(first: u32) -> io::Result<()> {
+    // SAFETY: `close_range` takes three integers and touches no memory.
+    cvt(unsafe { libc::syscall(libc::SYS_close_range, first, u32::MAX, 0u32) }).map(drop)
+}
+
+// ------------------------------------------------------------- capabilities
+
+const PR_CAPBSET_DROP: libc::c_int = 24;
+const PR_CAP_AMBIENT: libc::c_int = 47;
+const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const PR_CAPBSET_READ: libc::c_int = 23;
+
+/// The highest capability number this kernel knows. `/proc` may be mounted
+/// without `sys`, so ask the kernel directly.
+fn last_cap() -> libc::c_ulong {
+    let mut cap: libc::c_ulong = 0;
+    // SAFETY: `prctl(PR_CAPBSET_READ, cap)` takes integers only and fails
+    // with EINVAL for a capability number the kernel does not have.
+    while cap < 63 && unsafe { libc::prctl(PR_CAPBSET_READ, cap + 1, 0, 0, 0) } >= 0 {
+        cap += 1;
+    }
+    cap
+}
+
+/// Removes every capability: bounding set, ambient set, and the effective,
+/// permitted and inheritable sets of the calling thread.
+pub fn drop_all_capabilities() -> io::Result<()> {
+    let last = last_cap();
+    for cap in 0..=last {
+        // SAFETY: `prctl(PR_CAPBSET_DROP, cap)` takes integers only.
+        cvt(libc::c_long::from(unsafe {
+            libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0)
+        }))?;
+    }
+    // SAFETY: `prctl(PR_CAP_AMBIENT, CLEAR_ALL)` takes integers only.
+    cvt(libc::c_long::from(unsafe {
+        libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
+    }))?;
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData::default(); 2];
+    // SAFETY: `header` and `data` are valid, live, correctly laid out
+    // (`repr(C)`) structures. Version 3 reads exactly two `CapData` entries,
+    // and `data` has two.
+    cvt(unsafe { libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) }).map(drop)
+}
+
+const PR_CAP_AMBIENT_RAISE: libc::c_ulong = 2;
+
+/// Keeps every capability across `execve` by raising the inheritable and
+/// ambient sets. Used only by control experiments that switch the `caps`
+/// layer off; without it the kernel would clear them for a non-root uid.
+pub fn retain_caps_across_exec() -> io::Result<()> {
+    let last = last_cap();
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData::default(); 2];
+    // SAFETY: valid `repr(C)` header and a two-entry output buffer, as
+    // version 3 requires.
+    cvt(unsafe { libc::syscall(libc::SYS_capget, &raw const header, data.as_mut_ptr()) })?;
+    for d in &mut data {
+        d.inheritable = d.permitted;
+    }
+    // SAFETY: as above, now reading the two entries.
+    cvt(unsafe { libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) })?;
+    for cap in 0..=last {
+        // SAFETY: `prctl(PR_CAP_AMBIENT, RAISE, cap)` takes integers only.
+        cvt(libc::c_long::from(unsafe {
+            libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0)
+        }))?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ seccomp
+
+const PR_SET_SECCOMP: libc::c_int = 22;
+const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+/// Installs a classic-BPF seccomp filter on the calling thread.
+///
+/// `no_new_privs` must already be set, or the kernel refuses.
+pub fn seccomp_install(program: &[libc::sock_filter]) -> io::Result<()> {
+    let len = u16::try_from(program.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "filter too long"))?;
+    let prog = libc::sock_fprog {
+        len,
+        filter: program.as_ptr().cast_mut(),
+    };
+    // SAFETY: `prog` points at `program`, which is live for the whole call.
+    // The kernel copies the filter and does not write through the pointer.
+    cvt(libc::c_long::from(unsafe {
+        libc::prctl(
+            PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            &raw const prog as libc::c_ulong,
+            0,
+            0,
+        )
+    }))
+    .map(drop)
+}
+
+// ----------------------------------------------------------------- landlock
+
+/// `struct landlock_ruleset_attr` for ABI 6 and later.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RulesetAttr {
+    /// Filesystem rights the ruleset handles (and so denies unless granted).
+    pub handled_access_fs: u64,
+    /// Network rights handled (ABI 4).
+    pub handled_access_net: u64,
+    /// Scopes (ABI 6).
+    pub scoped: u64,
+}
+
+#[repr(C, packed)]
+struct PathBeneath {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// Returns the Landlock ABI version, or `None` if Landlock is unavailable.
+pub fn landlock_abi() -> Option<u32> {
+    // SAFETY: with a null attribute, size 0 and the VERSION flag, the call
+    // reads no memory.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            1u32,
+        )
+    };
+    u32::try_from(ret).ok().filter(|v| *v > 0)
+}
+
+/// Creates a Landlock ruleset. `size` is how many bytes of `attr` to pass.
+pub fn landlock_create(attr: &RulesetAttr, size: usize) -> io::Result<OwnedFd> {
+    debug_assert!(size <= std::mem::size_of::<RulesetAttr>());
+    // SAFETY: `attr` is a valid `repr(C)` struct and `size` never exceeds its
+    // length, so the kernel reads only initialised bytes.
+    let fd = cvt(unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::from_ref(attr),
+            size,
+            0u32,
+        )
+    })?;
+    let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("bad ruleset fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Allows `access` beneath the directory or file open at `parent`.
+pub fn landlock_add_path(
+    ruleset: BorrowedFd<'_>,
+    access: u64,
+    parent: BorrowedFd<'_>,
+) -> io::Result<()> {
+    let rule = PathBeneath {
+        allowed_access: access,
+        parent_fd: parent.as_raw_fd(),
+    };
+    // SAFETY: `rule` is a valid packed `repr(C)` struct matching the kernel's
+    // `landlock_path_beneath_attr`; both descriptors are borrowed and open.
+    cvt(unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset.as_raw_fd(),
+            1u32, // LANDLOCK_RULE_PATH_BENEATH
+            &raw const rule,
+            0u32,
+        )
+    })
+    .map(drop)
+}
+
+/// Enforces the ruleset on the calling thread. `no_new_privs` must be set.
+pub fn landlock_restrict(ruleset: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: takes a descriptor and a flags word; reads no memory.
+    cvt(unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) })
+        .map(drop)
+}
+
+// -------------------------------------------------------------- mount API
+
+const AT_EMPTY_PATH: u32 = 0x1000;
+const AT_RECURSIVE: u32 = 0x8000;
+const OPEN_TREE_CLONE: u32 = 1;
+const OPEN_TREE_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
+const MOVE_MOUNT_F_EMPTY_PATH: u32 = 4;
+const RESOLVE_NO_MAGICLINKS: u64 = 2;
+const RESOLVE_NO_SYMLINKS: u64 = 4;
+
+/// Mount attribute: read-only.
+pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
+/// Mount attribute: ignore set-id bits.
+pub const MOUNT_ATTR_NOSUID: u64 = 0x2;
+/// Mount attribute: no device nodes.
+pub const MOUNT_ATTR_NODEV: u64 = 0x4;
+/// Mount attribute: no execution.
+pub const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+
+#[repr(C)]
+struct MountAttrArg {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// Opens `path` as an `O_PATH` descriptor, failing if any component is a
+/// symbolic link (or a magic link such as `/proc/self/fd/N`).
+pub fn open_path_no_symlinks(path: &Path) -> io::Result<OwnedFd> {
+    let c = cstr(path)?;
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    // SAFETY: `c` is a NUL-terminated string and `how` a valid `repr(C)`
+    // struct; both outlive the call, and the size passed is its real size.
+    let fd = cvt(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            &raw const how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    })?;
+    let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("bad fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Clones the mount tree at `fd` (recursively) into a detached mount.
+pub fn open_tree_clone(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    // SAFETY: the path argument is a pointer to a static NUL-terminated empty
+    // string; the other arguments are integers.
+    let new = cvt(unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH | AT_RECURSIVE,
+        )
+    })?;
+    let new = RawFd::try_from(new).map_err(|_| io::Error::other("bad fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// Sets mount attributes on a detached mount tree and all mounts below it.
+pub fn mount_setattr_recursive(fd: BorrowedFd<'_>, set: u64) -> io::Result<()> {
+    let attr = MountAttrArg {
+        attr_set: set,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    // SAFETY: `attr` is a valid `repr(C)` struct; the size passed is its real
+    // size; the path is a static empty C string.
+    cvt(unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            AT_EMPTY_PATH | AT_RECURSIVE,
+            &raw const attr,
+            std::mem::size_of::<MountAttrArg>(),
+        )
+    })
+    .map(drop)
+}
+
+/// Attaches a detached mount to `target`.
+pub fn move_mount(fd: BorrowedFd<'_>, target: &Path) -> io::Result<()> {
+    let t = cstr(target)?;
+    // SAFETY: both strings are NUL-terminated and live for the call.
+    cvt(unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            t.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    })
+    .map(drop)
+}
+
+// ---------------------------------------------------------------- network
+
+/// Brings the loopback interface up in the current network namespace.
+pub fn loopback_up() -> io::Result<()> {
+    // SAFETY: plain `socket` call with integer arguments.
+    let fd = cvt(libc::c_long::from(unsafe {
+        libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0)
+    }))?;
+    let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("bad fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `ifreq` is plain data for which all-zero is a valid value.
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, src) in req.ifr_name.iter_mut().zip(c"lo".to_bytes_with_nul()) {
+        *dst = *src as libc::c_char;
+    }
+    // SAFETY: `req` is a valid `ifreq` that outlives the call; SIOCGIFFLAGS
+    // writes the flags member of the union, which is plain data.
+    cvt(libc::c_long::from(unsafe {
+        libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut req)
+    }))?;
+    // SAFETY: SIOCGIFFLAGS just initialised the `ifru_flags` union member.
+    unsafe {
+        req.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    }
+    // SAFETY: same `req`, now with the up flag set.
+    cvt(libc::c_long::from(unsafe {
+        libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const req)
+    }))
+    .map(drop)
+}
+
+// ------------------------------------------------------------ probe support
+//
+// Raw kernel entries used only by the siege probes. Each one performs a
+// single, harmless request and reports what the kernel answered.
+
+/// Calls `getpid` through the x32 syscall ABI (number with bit 30 set).
+pub fn probe_x32_getpid() -> io::Result<i64> {
+    const X32_BIT: libc::c_long = 0x4000_0000;
+    // SAFETY: `getpid` takes no arguments and touches no memory. Under a
+    // seccomp filter that kills x32 entry the process dies instead of
+    // returning, which is the behaviour the probe looks for.
+    cvt(unsafe { libc::syscall(X32_BIT | libc::SYS_getpid) }).map(i64::from)
+}
+
+/// Calls `getpid` through the 32-bit `int 0x80` entry.
+#[cfg(target_arch = "x86_64")]
+pub fn probe_int80_getpid() -> i64 {
+    let ret: i64;
+    // SAFETY: `int 0x80` enters the 32-bit compat syscall path with
+    // eax = 20 (`getpid` on i386). The call reads and writes only `rax`;
+    // `rbx` is saved by hand because LLVM reserves it.
+    unsafe {
+        std::arch::asm!(
+            "xchg {tmp:r}, rbx",
+            "int 0x80",
+            "xchg {tmp:r}, rbx",
+            tmp = inout(reg) 0u64 => _,
+            inout("rax") 20u64 => ret,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// Asks the kernel for the session keyring id (`keyctl(GET_KEYRING_ID)`).
+pub fn probe_keyctl_session() -> io::Result<i64> {
+    const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
+    const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
+    // SAFETY: integer arguments only; `create = 0` so nothing is created.
+    cvt(unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_GET_KEYRING_ID,
+            KEY_SPEC_SESSION_KEYRING,
+            0,
+        )
+    })
+    .map(i64::from)
+}
+
+/// Calls `io_uring_setup` with a zeroed parameter block and closes the ring.
+pub fn probe_io_uring_setup() -> io::Result<()> {
+    let mut params = [0u8; 120]; // sizeof(struct io_uring_params)
+    // SAFETY: `params` is a writable buffer of the size the kernel expects.
+    let fd = cvt(unsafe { libc::syscall(libc::SYS_io_uring_setup, 4u32, params.as_mut_ptr()) })?;
+    let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("bad fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+    Ok(())
+}
+
+/// Creates a SysV message queue with the given key and returns its id.
+pub fn sysv_msgq_create(key: i32) -> io::Result<i32> {
+    // SAFETY: integer arguments only.
+    let id = unsafe { libc::msgget(key, libc::IPC_CREAT | libc::IPC_EXCL | 0o600) };
+    cvt(libc::c_long::from(id)).map(|_| id)
+}
+
+/// Looks up a SysV message queue by key, without creating it.
+pub fn sysv_msgq_lookup(key: i32) -> io::Result<i32> {
+    // SAFETY: integer arguments only.
+    let id = unsafe { libc::msgget(key, 0) };
+    cvt(libc::c_long::from(id)).map(|_| id)
+}
+
+/// Removes a SysV message queue.
+pub fn sysv_msgq_remove(id: i32) -> io::Result<()> {
+    // SAFETY: `IPC_RMID` ignores the buffer argument, so a null pointer is fine.
+    cvt(libc::c_long::from(unsafe {
+        libc::msgctl(id, libc::IPC_RMID, std::ptr::null_mut())
+    }))
+    .map(drop)
+}
