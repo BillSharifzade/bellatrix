@@ -1,0 +1,279 @@
+//! End-to-end tests of the sandbox through the library and the binary.
+
+#[macro_use]
+mod common;
+
+use std::process::{Command, Stdio};
+
+use bellatrix::{Error, Layer, LayerState, Policy, Sandbox};
+use common::{BIN, cgroup_available, temp, tool};
+
+fn sandbox(policy: Policy) -> Sandbox {
+    Sandbox::new(policy).helper(BIN)
+}
+
+fn run_ok(policy: Policy, argv: &[&str]) -> bellatrix::Outcome {
+    sandbox(policy).command(argv.iter().copied()).capture_output().run().expect("sandbox run")
+}
+
+#[test]
+fn a_normal_run_reports_every_layer() {
+    sandboxed!("a_normal_run_reports_every_layer");
+    let Some(id) = tool("id") else { return };
+    let out = run_ok(Policy::default(), &[&id]);
+    let r = &out.report;
+    assert_eq!(r.exit_code, Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("uid=1000"));
+    for layer in Layer::ALL {
+        let l = r.layer(layer).unwrap_or_else(|| panic!("{layer} missing from the report"));
+        assert!(
+            !matches!(l.state, LayerState::Disabled | LayerState::Unavailable),
+            "{layer}: {:?}",
+            l.state
+        );
+    }
+    for must in [Layer::UserNs, Layer::MountNs, Layer::PidNs, Layer::NetNs, Layer::Landlock, Layer::Seccomp, Layer::NoNewPrivs, Layer::Caps, Layer::FdClose] {
+        assert_eq!(r.layer(must).map(|l| l.state), Some(LayerState::Active), "{must}");
+    }
+    assert!(r.wall_ms > 0.0 && r.peak_memory_bytes.is_some());
+}
+
+#[test]
+fn exit_codes_and_signals_are_reported() {
+    sandboxed!("exit_codes_and_signals_are_reported");
+    let Some(sh) = tool("sh") else { return };
+    let out = run_ok(Policy::default(), &[&sh, "-c", "exit 7"]);
+    assert_eq!(out.report.exit_code, Some(7));
+    assert_eq!(out.report.shell_status(), 7);
+    let out = run_ok(Policy::default(), &[&sh, "-c", "kill -KILL $$"]);
+    assert_eq!(out.report.signal.as_deref(), Some("SIGKILL"));
+    assert_eq!(out.report.shell_status(), 137);
+}
+
+#[test]
+fn the_environment_is_rebuilt_not_inherited() {
+    sandboxed!("the_environment_is_rebuilt_not_inherited");
+    let Some(env) = tool("env") else { return };
+    let mut p = Policy::default();
+    p.process.env.insert("KEPT".into(), "yes".into());
+    p.process.inherit_env = vec!["PASSED".into()];
+    let secret = [("PASSED".to_string(), "p".to_string()), ("HIDDEN".to_string(), "h".to_string())];
+    let out = sandbox(p).command([env.as_str()]).capture_output().ambient_env(secret).run().expect("run");
+    let mut lines: Vec<_> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        ["HOME=/tmp", "KEPT=yes", "LANG=C.UTF-8", "PASSED=p", "PATH=/usr/local/bin:/usr/bin:/bin"]
+    );
+}
+
+#[test]
+fn the_timeout_kills_the_whole_tree() {
+    sandboxed!("the_timeout_kills_the_whole_tree");
+    let Some(sh) = tool("sh") else { return };
+    let mut p = Policy::default();
+    p.process.timeout = bellatrix::policy::Span(std::time::Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let out = run_ok(p, &[&sh, "-c", "sleep 30 & sleep 30 & wait"]);
+    assert!(out.report.timed_out);
+    assert_eq!(out.report.shell_status(), 124);
+    assert!(started.elapsed().as_secs() < 6, "took {:?}", started.elapsed());
+    assert!(out.report.limits_hit.contains(&"timeout".to_string()));
+}
+
+#[test]
+fn captured_output_is_bounded() {
+    sandboxed!("captured_output_is_bounded");
+    let Some(head) = tool("head") else { return };
+    let mut p = Policy::default();
+    p.limits.output = bellatrix::policy::Size(1024);
+    let out = run_ok(p, &[&head, "-c", "5000000", "/dev/zero"]);
+    assert_eq!(out.stdout.len(), 1024);
+    assert!(out.report.stdout_truncated);
+    assert!(!out.report.stderr_truncated);
+}
+
+#[test]
+fn a_missing_program_means_no_start() {
+    sandboxed!("a_missing_program_means_no_start");
+    let err = sandbox(Policy::default()).command(["/no/such/program"]).run().unwrap_err();
+    assert!(matches!(&err, Error::Setup(e) if e.layer == "exec"), "{err}");
+}
+
+#[test]
+fn a_missing_working_directory_means_no_start() {
+    sandboxed!("a_missing_working_directory_means_no_start");
+    let Some(t) = tool("true") else { return };
+    let mut p = Policy::default();
+    p.process.cwd = "/nowhere".into();
+    let err = sandbox(p).command([t.as_str()]).run().unwrap_err();
+    assert!(matches!(&err, Error::Setup(e) if e.layer == "cwd"), "{err}");
+}
+
+#[test]
+fn a_missing_policy_path_means_no_start() {
+    sandboxed!("a_missing_policy_path_means_no_start");
+    let Some(t) = tool("true") else { return };
+    let mut p = Policy::default();
+    p.filesystem.read.push("/definitely/not/here".into());
+    let err = sandbox(p).command([t.as_str()]).run().unwrap_err();
+    assert!(matches!(&err, Error::Setup(e) if e.layer == "mount_ns"), "{err}");
+}
+
+#[test]
+fn a_bind_source_swapped_before_the_mount_means_no_start() {
+    sandboxed!("a_bind_source_swapped_before_the_mount_means_no_start");
+    let Some(sh) = tool("sh") else { return };
+    let dir = temp("swap");
+    let (work, other) = (dir.join("work"), dir.join("other"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut p = Policy::default();
+    p.filesystem.write.push(work.clone());
+    let (w2, o2) = (work.clone(), other.clone());
+    let cmd = format!("touch {}/ran", work.display());
+    let err = sandbox(p)
+        .command([sh.as_str(), "-c", cmd.as_str()])
+        .before_spawn(Box::new(move || {
+            std::fs::remove_dir(&w2).unwrap();
+            std::os::unix::fs::symlink(&o2, &w2).unwrap();
+        }))
+        .run()
+        .unwrap_err();
+    assert!(matches!(&err, Error::Setup(e) if e.layer == "bind_check"), "{err}");
+    assert!(!other.join("ran").exists(), "the program ran against the swapped directory");
+}
+
+#[test]
+fn landlock_and_the_mounts_each_hide_a_host_file() {
+    sandboxed!("landlock_and_the_mounts_each_hide_a_host_file");
+    let Some(cat) = tool("cat") else { return };
+    let dir = temp("hide");
+    let secret = dir.join("secret");
+    std::fs::write(&secret, "decoy").unwrap();
+    let path = secret.to_str().unwrap().to_string();
+    let attempt = |off: &[Layer]| {
+        let mut sb = sandbox(Policy::default()).command([cat.as_str(), path.as_str()]).capture_output();
+        for l in off {
+            sb = sb.disable(*l);
+        }
+        String::from_utf8_lossy(&sb.run().expect("run").stdout).into_owned()
+    };
+    assert_eq!(attempt(&[]), "");
+    assert_eq!(attempt(&[Layer::MountNs]), "", "Landlock alone must stop it");
+    assert_eq!(attempt(&[Layer::Landlock]), "", "the mount namespace alone must stop it");
+    assert_eq!(attempt(&[Layer::MountNs, Layer::Landlock]), "decoy", "the control must succeed");
+}
+
+#[test]
+fn the_memory_limit_kills_with_a_cgroup() {
+    sandboxed!("the_memory_limit_kills_with_a_cgroup");
+    if !cgroup_available("the_memory_limit_kills_with_a_cgroup") {
+        return;
+    }
+    let Some(tail) = tool("tail") else { return };
+    let mut p = Policy::default();
+    p.limits.memory = Some(bellatrix::policy::Size(24 << 20));
+    p.process.timeout = bellatrix::policy::Span(std::time::Duration::from_secs(20));
+    let out = run_ok(p, &[&tail, "/dev/zero"]);
+    assert_eq!(out.report.limit_backends["memory"], "cgroup");
+    assert!(out.report.limits_hit.contains(&"memory".to_string()), "{:?}", out.report);
+    assert_eq!(out.report.signal.as_deref(), Some("SIGKILL"));
+    assert!(out.report.peak_memory_bytes.unwrap_or(0) <= 25 << 20);
+}
+
+#[test]
+fn without_a_cgroup_limits_fall_back_to_rlimits_and_say_so() {
+    sandboxed!("without_a_cgroup_limits_fall_back_to_rlimits_and_say_so");
+    let Some(tail) = tool("tail") else { return };
+    let mut p = Policy::default();
+    p.limits.memory = Some(bellatrix::policy::Size(64 << 20));
+    let out = sandbox(p).use_cgroup(false).command([tail.as_str(), "/dev/zero"]).capture_output().run().unwrap();
+    let r = out.report;
+    assert!(!r.cgroup.used);
+    assert_eq!(r.limit_backends["memory"], "rlimit");
+    assert_eq!(r.limit_backends["pids"], "rlimit");
+    assert_ne!(r.exit_code, Some(0), "tail should fail when it cannot allocate");
+    assert_eq!(r.peak_memory_source.as_deref(), Some("rusage"));
+}
+
+#[test]
+fn requiring_a_cgroup_that_is_unavailable_means_no_start() {
+    sandboxed!("requiring_a_cgroup_that_is_unavailable_means_no_start");
+    let Some(t) = tool("true") else { return };
+    let mut p = Policy::default();
+    p.require.cgroup = true;
+    let err = sandbox(p).use_cgroup(false).command([t.as_str()]).run().unwrap_err();
+    assert!(matches!(&err, Error::Setup(e) if e.layer == "cgroup"), "{err}");
+}
+
+#[test]
+fn the_cpu_limit_is_reported() {
+    sandboxed!("the_cpu_limit_is_reported");
+    let Some(sh) = tool("sh") else { return };
+    let mut p = Policy::default();
+    p.limits.cpu_time = Some(bellatrix::policy::Span(std::time::Duration::from_secs(1)));
+    p.process.timeout = bellatrix::policy::Span(std::time::Duration::from_secs(20));
+    let out = run_ok(p, &[&sh, "-c", "while :; do :; done"]);
+    assert!(out.report.limits_hit.contains(&"cpu_time".to_string()), "{:?}", out.report.limits_hit);
+    assert!(!out.report.timed_out);
+}
+
+// ---- the command line
+
+fn cli(args: &[&str]) -> std::process::Output {
+    Command::new(BIN).args(args).stdin(Stdio::null()).output().expect("run bellatrix")
+}
+
+#[test]
+fn cli_run_passes_the_exit_status_through() {
+    sandboxed!("cli_run_passes_the_exit_status_through");
+    let Some(sh) = tool("sh") else { return };
+    let out = cli(&["run", "--quiet", "--", &sh, "-c", "exit 3"]);
+    assert_eq!(out.status.code(), Some(3));
+    let out = cli(&["run", "--", "/no/such/program"]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("program not started"));
+}
+
+#[test]
+fn cli_writes_a_json_report() {
+    sandboxed!("cli_writes_a_json_report");
+    let Some(t) = tool("true") else { return };
+    let dir = temp("report");
+    let file = dir.join("r.json");
+    let out = cli(&["run", "--quiet", "--report", file.to_str().unwrap(), "--", &t]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(v["outcome"], "exited");
+    assert!(v["layers"].as_array().unwrap().len() >= 23);
+    assert!(v["limit_backends"]["memory"].is_string());
+}
+
+#[test]
+fn cli_rejects_a_policy_with_an_unknown_key() {
+    let dir = temp("badpolicy");
+    let file = dir.join("p.toml");
+    std::fs::write(&file, "[process]\ntimeuot = \"5s\"\n").unwrap();
+    let out = cli(&["run", "--policy", file.to_str().unwrap(), "--", "/usr/bin/true"]);
+    assert_eq!(out.status.code(), Some(125));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("timeuot"), "{err}");
+    let out = cli(&["explain", file.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(125));
+}
+
+#[test]
+fn cli_explain_describes_the_init_template() {
+    let dir = temp("explain");
+    let file = dir.join("p.toml");
+    let init = cli(&["init"]);
+    assert!(init.status.success());
+    std::fs::write(&file, &init.stdout).unwrap();
+    let out = cli(&["explain", file.to_str().unwrap()]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    for needle in ["FILES", "NETWORK", "None.", "LIMITS", "SYSTEM CALLS", "uid 1000"] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+}

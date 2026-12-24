@@ -80,10 +80,17 @@ impl Cgroup {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("bellatrix-{}-{n}", std::process::id());
         let path = parent.join(&name);
-        fs::create_dir(&path)?;
+        // Registered before the directory exists, so a concurrent sweep in this
+        // process never takes it for a leftover.
         live(|set| {
-            set.insert(name);
+            set.insert(name.clone());
         });
+        if let Err(e) = fs::create_dir(&path) {
+            live(|set| {
+                set.remove(&name);
+            });
+            return Err(e);
+        }
         Ok(Cgroup { path })
     }
 

@@ -66,6 +66,7 @@ pub struct Sandbox {
     stderr: Output,
     ambient: Vec<(String, String)>,
     hook: Option<Box<dyn FnOnce() + Send>>,
+    use_cgroup: bool,
 }
 
 impl Sandbox {
@@ -80,6 +81,7 @@ impl Sandbox {
             stderr: Output::Inherit,
             ambient: Vec::new(),
             hook: None,
+            use_cgroup: true,
         }
     }
 
@@ -141,6 +143,15 @@ impl Sandbox {
     #[must_use]
     pub fn ambient_env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Sandbox {
         self.ambient.extend(vars);
+        self
+    }
+
+    /// Chooses whether to try cgroup v2 for limits (default: yes). With `false`
+    /// the limits use rlimits, as they do on a host without a delegated
+    /// cgroup.
+    #[must_use]
+    pub fn use_cgroup(mut self, yes: bool) -> Sandbox {
+        self.use_cgroup = yes;
         self
     }
 
@@ -275,7 +286,7 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
     let layout = rootfs::plan(&policy)?;
 
     // cgroup, or the reason there is none.
-    let (cgroup, cgroup_report) = open_cgroup(&policy, &sb.disabled)?;
+    let (cgroup, cgroup_report) = open_cgroup(&policy, &sb.disabled, sb.use_cgroup)?;
     let backend = |has_limit: bool| match (has_limit, &cgroup) {
         (false, _) => Backend::None,
         (true, Some(_)) => Backend::Cgroup,
@@ -504,9 +515,10 @@ fn drain(c: &mut Capture) {
 fn open_cgroup(
     policy: &Policy,
     disabled: &BTreeSet<Layer>,
+    wanted: bool,
 ) -> Result<(Option<Cgroup>, CgroupReport), Error> {
     let none = |detail: String| CgroupReport { used: false, detail };
-    let attempt = cgroup::find_parent().and_then(|parent| {
+    let attempt = (if wanted { cgroup::find_parent() } else { Err("disabled by the caller".to_string()) }).and_then(|parent| {
         Cgroup::create(&parent)
             .map_err(|e| format!("cannot create a cgroup in {}: {e}", parent.display()))
             .map(|cg| (cg, parent))

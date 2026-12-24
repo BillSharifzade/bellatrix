@@ -1,0 +1,20 @@
+# Run a build or a test suite on code you do not trust.
+# The compiler may read the system and write to ./target. Nothing else.
+
+[process]
+timeout = "5m"
+cwd = "/work"
+
+[filesystem]
+read = ["/usr", "/lib", "/lib64", "/etc/ssl"]
+write = ["/home/me/src/project/target"]
+tmp_size = "512M"
+exec_writable = true      # build scripts run what they just compiled
+
+[limits]
+memory = "2G"
+pids = 512
+file_size = "512M"
+
+[network]
+mode = "none"

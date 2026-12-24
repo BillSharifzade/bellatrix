@@ -198,10 +198,14 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
         pid_ns: !ctx.off(Layer::PidNs),
     })?;
     ctx.layer(Layer::MountNs, LayerState::Active, format!("{} mounts", cfg.layout.binds.len()));
-    ctx.layer(Layer::RoMounts, LayerState::Active, "");
-    ctx.layer(Layer::NoexecMounts, LayerState::Active, if cfg.policy.filesystem.exec_writable { "off by policy" } else { "" });
-    ctx.layer(Layer::BindCheck, LayerState::Active, "openat2 NO_SYMLINKS + inode check");
-    ctx.layer(Layer::ProcSubset, LayerState::Active, "");
+    // Without the mount namespace there is no new root, so the layers that
+    // shape it did not apply either. Say so instead of reporting them active.
+    let rooted = if ctx.off(Layer::MountNs) { LayerState::Disabled } else { LayerState::Active };
+    ctx.layer(Layer::RoMounts, rooted, "");
+    let noexec = if cfg.policy.filesystem.exec_writable { "off by policy" } else { "" };
+    ctx.layer(Layer::NoexecMounts, rooted, noexec);
+    ctx.layer(Layer::BindCheck, rooted, "openat2 NO_SYMLINKS + inode check");
+    ctx.layer(Layer::ProcSubset, rooted, "");
 
     nix::sys::prctl::set_no_new_privs().map_err(SetupError::from(Layer::NoNewPrivs))?;
     ctx.layer(Layer::NoNewPrivs, LayerState::Active, "");

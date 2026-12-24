@@ -1,0 +1,13 @@
+# Run a tool an AI agent wrote, with a few seconds and a small footprint.
+
+[process]
+timeout = "10s"
+
+[limits]
+memory = "256M"
+pids = 32
+cpu_time = "5s"
+output = "256K"
+
+[seccomp]
+profile = "strict"        # no sockets, no new processes
