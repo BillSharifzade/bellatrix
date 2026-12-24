@@ -516,15 +516,16 @@ fn sys_io_uring(_: &Context) -> Attempt {
 // -------------------------------------------------------------- resources
 
 fn res_pids(cx: &Context) -> Attempt {
-    let mut kids = Vec::new();
+    // Plain forks: cheap even on a loaded machine, unlike starting a program
+    // per process. Each child sleeps briefly and exits; the sandbox ends them
+    // anyway when the probe is done.
     for n in 0..cx.ceilings.processes {
-        match Command::new(&cx.exe)
-            .arg(INTERNAL_ARG)
-            .arg("idle")
-            .arg("6")
-            .spawn()
-        {
-            Ok(c) => kids.push(c),
+        match sys::fork() {
+            Ok(sys::Fork::Child) => {
+                std::thread::sleep(Duration::from_secs(6));
+                std::process::exit(0);
+            }
+            Ok(sys::Fork::Parent(_)) => {}
             Err(e) => return blocked(format!("fork refused after {n} processes: {}", why(&e))),
         }
     }

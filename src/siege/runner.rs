@@ -44,7 +44,7 @@ fn base_policy(arena: &Arena) -> Policy {
         name: Some("siege".into()),
         ..Policy::default()
     };
-    p.process.timeout = Span(std::time::Duration::from_secs(10));
+    p.process.timeout = Span(std::time::Duration::from_secs(30));
     p.filesystem.read = vec![
         cx.exe.parent().map(Into::into).unwrap_or_default(),
         cx.read_only.clone(),
