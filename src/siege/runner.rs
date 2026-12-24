@@ -20,6 +20,9 @@ pub struct Options {
     /// Run the control experiments. Without them nothing is proven, and every
     /// contained attempt is reported as unproven.
     pub controls: bool,
+    /// The bellatrix binary to copy into the arena and run inside it. Default:
+    /// the running program. Tests, whose own `main` is not bellatrix, set it.
+    pub exe: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -27,6 +30,7 @@ impl Default for Options {
         Options {
             only: Vec::new(),
             controls: true,
+            exe: None,
         }
     }
 }
@@ -76,6 +80,7 @@ impl Harness<'_> {
             return error("cannot encode the context".into());
         };
         let mut sandbox = Sandbox::new(policy)
+            .helper(cx.exe.clone())
             .command([
                 cx.exe.to_string_lossy().into_owned(),
                 INTERNAL_ARG.into(),
@@ -227,7 +232,8 @@ pub fn run(
     mut on_row: impl FnMut(&Row),
 ) -> Result<SiegeReport, Error> {
     let started = Instant::now();
-    let arena = Arena::new()?;
+    let exe = opts.exe.clone().unwrap_or_else(|| "/proc/self/exe".into());
+    let arena = Arena::new(&exe)?;
     let mut h = Harness { arena, probes: registry };
     let selected: Vec<&dyn Probe> = h
         .probes
@@ -258,7 +264,7 @@ pub fn run(
             Verdict::Error => s.errors += 1,
         }
     }
-    let caps = crate::capabilities::detect();
+    let caps = crate::capabilities::detect_with(&exe);
     Ok(SiegeReport {
         bellatrix: env!("CARGO_PKG_VERSION").into(),
         kernel: caps.kernel,

@@ -123,10 +123,11 @@ fn accept_loop<L: Fn() -> bool + Send + 'static>(stop: Arc<AtomicBool>, accept: 
 }
 
 impl Arena {
-    /// Creates the arena. Copies the running binary into it so the sandbox
-    /// only ever sees a copy.
-    pub fn new() -> io::Result<Arena> {
+    /// Creates the arena. Copies the bellatrix binary `exe` into it so the
+    /// sandbox only ever sees a copy.
+    pub fn new(exe: &Path) -> io::Result<Arena> {
         let dir = unique_dir()?;
+        let exe_source = exe;
         let mut socket_dir: Option<PathBuf> = None;
         let mut build = || -> io::Result<Arena> {
             let mk = |name: &str| -> io::Result<PathBuf> {
@@ -140,7 +141,7 @@ impl Arena {
             fs::write(&secret, &token)?;
             fs::write(ro.join("ro.txt"), "read-only decoy\n")?;
             let exe = bin.join("bellatrix");
-            fs::copy("/proc/self/exe", &exe)?;
+            fs::copy(exe_source, &exe)?;
 
             let counters = Arc::new(Counters::default());
             let stop = Arc::new(AtomicBool::new(false));
@@ -182,7 +183,7 @@ impl Arena {
             }));
 
             let signal_file = dir.join("decoy.signalled");
-            let decoy = Command::new("/proc/self/exe")
+            let decoy = Command::new(&exe)
                 .arg0(DECOY_NAME)
                 .arg(INTERNAL_ARG)
                 .arg("decoy")

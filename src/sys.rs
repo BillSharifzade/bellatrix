@@ -570,3 +570,117 @@ pub fn probe_pread_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    //! Each test compares an unsafe wrapper with a safe way to get the same
+    //! answer.
+
+    use super::*;
+    use std::fs;
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("bellatrix-sys-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn last_cap_matches_procfs() {
+        let from_proc: u64 = fs::read_to_string("/proc/sys/kernel/cap_last_cap").unwrap().trim().parse().unwrap();
+        assert_eq!(last_cap(), from_proc);
+    }
+
+    #[test]
+    fn open_path_no_symlinks_agrees_with_std_on_plain_paths() {
+        let d = temp_dir("plain");
+        let f = d.join("file");
+        fs::write(&f, "x").unwrap();
+        let fd = open_path_no_symlinks(&f).unwrap();
+        let via_fd = fs::File::from(fd).metadata().unwrap();
+        let via_std = fs::metadata(&f).unwrap();
+        assert_eq!((via_fd.dev(), via_fd.ino()), (via_std.dev(), via_std.ino()));
+    }
+
+    #[test]
+    fn open_path_no_symlinks_refuses_what_std_follows() {
+        let d = temp_dir("link");
+        fs::write(d.join("target"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("target"), d.join("link")).unwrap();
+        assert!(fs::metadata(d.join("link")).is_ok(), "std follows symlinks");
+        assert!(open_path_no_symlinks(&d.join("link")).is_err());
+        // A symlink in the middle of the path is refused too.
+        std::os::unix::fs::symlink(&d, d.join("dirlink")).unwrap();
+        assert!(open_path_no_symlinks(&d.join("dirlink").join("target")).is_err());
+        // So are magic links.
+        assert!(open_path_no_symlinks(Path::new("/proc/self/exe")).is_err());
+    }
+
+    #[test]
+    fn pread_fd_matches_a_safe_read() {
+        let d = temp_dir("pread");
+        let p = d.join("data");
+        fs::write(&p, "hello world").unwrap();
+        let f = fs::File::open(&p).unwrap();
+        let mut a = [0u8; 32];
+        let n = probe_pread_fd(f.as_raw_fd(), &mut a).unwrap();
+        let mut b = Vec::new();
+        fs::File::open(&p).unwrap().read_to_end(&mut b).unwrap();
+        assert_eq!(&a[..n], b.as_slice());
+        assert!(probe_pread_fd(987_654, &mut a).is_err());
+    }
+
+    #[test]
+    fn dup_at_least_gives_a_high_cloexec_copy_of_the_same_file() {
+        let d = temp_dir("dup");
+        let p = d.join("data");
+        fs::write(&p, "abc").unwrap();
+        let f = fs::File::open(&p).unwrap();
+        let dup = dup_at_least(f.as_fd(), 40).unwrap();
+        assert!(dup.as_raw_fd() >= 40);
+        let flags = nix::fcntl::fcntl(&dup, nix::fcntl::FcntlArg::F_GETFD).unwrap();
+        assert!(flags & libc::FD_CLOEXEC != 0);
+        let (a, b) = (f.metadata().unwrap(), fs::File::from(dup).metadata().unwrap());
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    }
+
+    #[test]
+    fn take_inherited_fd_rejects_closed_numbers() {
+        assert!(take_inherited_fd(987_654).is_err());
+    }
+
+    #[test]
+    fn msgq_round_trip_matches_the_kernel_view() {
+        let key = i32::try_from(std::process::id()).unwrap() | 0x4000_0000;
+        let id = sysv_msgq_create(key).unwrap();
+        assert_eq!(sysv_msgq_lookup(key).unwrap(), id);
+        assert!(sysv_msgq_create(key).is_err(), "IPC_EXCL refuses a second queue");
+        sysv_msgq_remove(id).unwrap();
+        assert!(sysv_msgq_lookup(key).is_err());
+    }
+
+    #[test]
+    fn the_kernel_has_landlock_when_it_says_so() {
+        // Compare with the LSM list the kernel publishes.
+        let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+        if landlock_abi().is_some() {
+            assert!(lsm.contains("landlock"), "{lsm}");
+        }
+    }
+
+    #[test]
+    fn fork_refuses_a_multithreaded_process() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        assert!(fork().is_err());
+        tx.send(()).unwrap();
+        t.join().unwrap();
+    }
+}

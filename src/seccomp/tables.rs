@@ -115,7 +115,6 @@ pub(super) const BASE: &[(&str, i64)] = &[
     ("timerfd_create", libc::SYS_timerfd_create),
     ("timerfd_settime", libc::SYS_timerfd_settime),
     ("timerfd_gettime", libc::SYS_timerfd_gettime),
-    ("memfd_create", libc::SYS_memfd_create),
     ("mmap", libc::SYS_mmap),
     ("mprotect", libc::SYS_mprotect),
     ("munmap", libc::SYS_munmap),
@@ -265,6 +264,7 @@ pub(super) const SPECIAL: &[(&str, i64)] = &[
 ];
 
 pub(super) const EXTRA: &[(&str, i64)] = &[
+    ("memfd_create", libc::SYS_memfd_create),
     ("ptrace", libc::SYS_ptrace),
     ("mount", libc::SYS_mount),
     ("umount2", libc::SYS_umount2),

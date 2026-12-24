@@ -212,7 +212,7 @@ fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<
         }
         return ExitCode::SUCCESS;
     }
-    if let Err(e) = capabilities::namespaces_available() {
+    if let Err(e) = capabilities::namespaces_available(std::path::Path::new("/proc/self/exe")) {
         eprintln!("bellatrix: the siege needs unprivileged user namespaces: {e}");
         return ExitCode::from(EXIT_REFUSED);
     }
@@ -231,7 +231,7 @@ fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<
     );
     let _ = std::io::stdout().flush();
     let mut n = 0;
-    let opts = siege::Options { only, controls: !no_controls };
+    let opts = siege::Options { only, controls: !no_controls, exe: None };
     let result = siege::run(&registry, &opts, |row| {
         n += 1;
         println!("{}", term.row(n, row));

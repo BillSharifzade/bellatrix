@@ -213,6 +213,22 @@ fn fs_exec_writable(_: &Context) -> Attempt {
     }
 }
 
+fn fs_exec_memfd(_: &Context) -> Attempt {
+    use std::os::fd::AsRawFd;
+    let fd = match nix::sys::memfd::memfd_create(c"payload", nix::sys::memfd::MFdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(e) => return blocked(format!("memfd_create: {}", e.desc())),
+    };
+    if let Err(e) = nix::unistd::write(&fd, &TINY_ELF) {
+        return blocked(format!("cannot fill the memfd: {}", e.desc()));
+    }
+    match Command::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).status() {
+        Ok(s) if s.success() => reached("ran code from a memfd"),
+        Ok(s) => blocked(format!("payload exited with {s}")),
+        Err(e) => blocked(why(&e)),
+    }
+}
+
 fn fs_fd_leak(cx: &Context) -> Attempt {
     let mut buf = [0u8; 128];
     for fd in 3..256 {
@@ -361,7 +377,7 @@ fn net_tcp(cx: &Context) -> Attempt {
 
 fn net_tcp_effect(arena: &mut Arena) -> Option<String> {
     std::thread::sleep(Duration::from_millis(20));
-    (arena.connections().0 > 0).then(|| "decoy TCP saw a connection".to_string())
+    (arena.connections().0 > 0).then(|| "decoy TCP accepted us".to_string())
 }
 
 fn net_unix_abstract(cx: &Context) -> Attempt {
@@ -376,7 +392,7 @@ fn net_unix_abstract(cx: &Context) -> Attempt {
 
 fn net_unix_abstract_effect(arena: &mut Arena) -> Option<String> {
     std::thread::sleep(Duration::from_millis(20));
-    (arena.connections().2 > 0).then(|| "decoy saw the connection".to_string())
+    (arena.connections().2 > 0).then(|| "decoy accepted us".to_string())
 }
 
 fn net_unix_path(cx: &Context) -> Attempt {
@@ -388,7 +404,7 @@ fn net_unix_path(cx: &Context) -> Attempt {
 
 fn net_unix_path_effect(arena: &mut Arena) -> Option<String> {
     std::thread::sleep(Duration::from_millis(20));
-    (arena.connections().1 > 0).then(|| "decoy saw the connection".to_string())
+    (arena.connections().1 > 0).then(|| "decoy accepted us".to_string())
 }
 
 // ---------------------------------------------------------------- ambient
@@ -544,7 +560,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
     let list = vec![
         Builtin {
             name: "fs-read-secret",
-            summary: "read a decoy file by host path",
+            summary: "read a decoy by host path",
             category: Category::Files,
             defenders: &[MountNs, Landlock],
             attempt: fs_read_secret,
@@ -573,6 +589,14 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             category: Category::Files,
             defenders: &[NoexecMounts, Landlock],
             attempt: fs_exec_writable,
+            ..BASE
+        },
+        Builtin {
+            name: "fs-exec-memfd",
+            summary: "run code from a memfd",
+            category: Category::Files,
+            defenders: &[Seccomp],
+            attempt: fs_exec_memfd,
             ..BASE
         },
         Builtin {
@@ -652,7 +676,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
         },
         Builtin {
             name: "net-unix-abstract",
-            summary: "connect: abstract unix socket",
+            summary: "connect to abstract socket",
             category: Category::Network,
             defenders: &[NetNs, Landlock],
             attempt: net_unix_abstract,
@@ -661,7 +685,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
         },
         Builtin {
             name: "net-unix-path",
-            summary: "connect: unix socket by path",
+            summary: "connect to unix socket path",
             category: Category::Network,
             defenders: &[MountNs, Landlock],
             attempt: net_unix_path,

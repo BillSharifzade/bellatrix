@@ -119,13 +119,13 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     }
 
     let _ = writeln!(s, "\nSYSTEM CALLS");
-    let allowed = seccomp::allowed_names(&policy.seccomp);
+    let allowed = seccomp::allowed_names(&policy.seccomp, policy.filesystem.exec_writable);
     let profile = match policy.seccomp.profile {
         Profile::Standard => "standard: threads, processes, files, local and IP sockets",
         Profile::Strict => "strict: no sockets and no new processes, threads only",
     };
     let _ = writeln!(s, "  {} allowed by name ({profile}).", allowed.len());
-    let _ = writeln!(s, "  Refused: mount, ptrace, bpf, io_uring, keyctl, namespace changes, module loading, 32-bit and x32 entry.");
+    let _ = writeln!(s, "  Refused: mount, ptrace, bpf, io_uring, keyctl, namespace changes, module loading, memfd_create, 32-bit and x32 entry.");
     let how = match policy.seccomp.on_violation {
         Violation::Errno => "A refused call returns EPERM.",
         Violation::Kill => "A refused call kills the program with SIGSYS.",

@@ -26,14 +26,17 @@ pub struct Columns {
 impl Columns {
     /// Picks widths for a terminal of `width` characters.
     pub fn for_width(width: usize) -> Columns {
-        let extra = width.saturating_sub(120);
         let narrow = width < 104;
-        Columns {
-            name: 19,
-            summary: 30 + extra * 3 / 5,
-            stopped: 26,
-            control: if narrow { 0 } else { 28 + extra * 2 / 5 },
-        }
+        // 2 indent, the index, the verdict, the fixed columns and the gaps.
+        let fixed = 2 + 2 + 2 + 19 + 2 + 2 + 26 + 2 + 2 + 8;
+        let free = width.saturating_sub(fixed);
+        let (summary, control) = if narrow {
+            (width.saturating_sub(fixed - 2).max(20), 0)
+        } else {
+            let summary = free * 8 / 15;
+            (summary, free - summary)
+        };
+        Columns { name: 19, summary, stopped: 26, control }
     }
 }
 

@@ -89,8 +89,15 @@ pub fn syscall_number(name: &str) -> Option<i64> {
 }
 
 /// The names the policy allows without argument checks.
-pub fn allowed_names(policy: &Seccomp) -> BTreeSet<&'static str> {
+///
+/// `memfd_create` is allowed only when the policy lets the program execute
+/// files it wrote (`exec_writable`): a memfd can be filled and then executed,
+/// and Landlock and `noexec` do not see it.
+pub fn allowed_names(policy: &Seccomp, exec_writable: bool) -> BTreeSet<&'static str> {
     let mut set: BTreeSet<&'static str> = BASE.iter().map(|(n, _)| *n).collect();
+    if exec_writable {
+        set.insert("memfd_create");
+    }
     if policy.profile == Profile::Standard {
         set.extend(NET.iter().chain(FORKS).map(|(n, _)| *n));
     }
@@ -110,8 +117,8 @@ pub fn allowed_names(policy: &Seccomp) -> BTreeSet<&'static str> {
 }
 
 /// Compiles the policy to a BPF program.
-pub fn compile(policy: &Seccomp) -> Program {
-    let names = allowed_names(policy);
+pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
+    let names = allowed_names(policy, exec_writable);
     let denied = |n: &str| policy.deny.iter().any(|d| d == n);
     let default_ret = match policy.on_violation {
         Violation::Errno => RET_ERRNO | libc::EPERM as u32,
@@ -263,7 +270,7 @@ mod tests {
 
     #[test]
     fn allows_the_basics_and_denies_the_dangerous() {
-        let p = compile(&Seccomp::default());
+        let p = compile(&Seccomp::default(), false);
         for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat, libc::SYS_futex, libc::SYS_execve] {
             assert_eq!(verdict(&p, nr, [0; 6]), RET_ALLOW, "nr {nr}");
         }
@@ -286,7 +293,7 @@ mod tests {
 
     #[test]
     fn foreign_architectures_and_x32_are_killed() {
-        let p = compile(&Seccomp::default());
+        let p = compile(&Seccomp::default(), false);
         // i386 and aarch64 audit arch values.
         for arch in [0x4000_0003u32, 0xC000_00B7, 0, u32::MAX] {
             assert_eq!(run(p.instructions(), arch, libc::SYS_getpid as u32, [0; 6]), RET_KILL_PROCESS);
@@ -298,7 +305,7 @@ mod tests {
 
     #[test]
     fn clone_refuses_namespaces_even_with_high_bits_set() {
-        let p = compile(&Seccomp::default());
+        let p = compile(&Seccomp::default(), false);
         let plain = 0x0000_0011u64 | 0x0100_0000; // SIGCHLD | CLONE_SETTLS-ish
         assert_eq!(verdict(&p, libc::SYS_clone, [plain, 0, 0, 0, 0, 0]), RET_ALLOW);
         for flag in [0x1000_0000u64, 0x2000_0000, 0x4000_0000, 0x0002_0000, 0x0400_0000, 0x0800_0000, 0x0200_0000] {
@@ -311,7 +318,7 @@ mod tests {
 
     #[test]
     fn socket_domains_are_limited() {
-        let p = compile(&Seccomp::default());
+        let p = compile(&Seccomp::default(), false);
         for ok in [1u64, 2, 10] {
             assert_eq!(verdict(&p, libc::SYS_socket, [ok, 1, 0, 0, 0, 0]), RET_ALLOW);
         }
@@ -322,7 +329,7 @@ mod tests {
 
     #[test]
     fn ioctl_blocks_terminal_injection_only() {
-        let p = compile(&Seccomp::default());
+        let p = compile(&Seccomp::default(), false);
         assert_eq!(verdict(&p, libc::SYS_ioctl, [0, 0x5413, 0, 0, 0, 0]), RET_ALLOW); // TIOCGWINSZ
         for cmd in [TIOCSTI, TIOCLINUX, TIOCCONS] {
             assert_eq!(verdict(&p, libc::SYS_ioctl, [0, u64::from(cmd), 0, 0, 0, 0]), EPERM_RET);
@@ -331,7 +338,7 @@ mod tests {
 
     #[test]
     fn strict_has_no_sockets_and_no_processes() {
-        let p = compile(&Seccomp { profile: Profile::Strict, ..Seccomp::default() });
+        let p = compile(&Seccomp { profile: Profile::Strict, ..Seccomp::default() }, false);
         assert_eq!(verdict(&p, libc::SYS_socket, [1, 1, 0, 0, 0, 0]), EPERM_RET);
         assert_eq!(verdict(&p, libc::SYS_connect, [0; 6]), EPERM_RET);
         assert_eq!(verdict(&p, libc::SYS_fork, [0; 6]), EPERM_RET);
@@ -348,7 +355,7 @@ mod tests {
             deny: vec!["uname".into(), "socket".into()],
             on_violation: Violation::Kill,
             ..Seccomp::default()
-        });
+        }, false);
         assert_eq!(verdict(&p, libc::SYS_ptrace, [0; 6]), RET_ALLOW);
         assert_eq!(verdict(&p, libc::SYS_uname, [0; 6]), RET_KILL_PROCESS);
         assert_eq!(verdict(&p, libc::SYS_socket, [1, 0, 0, 0, 0, 0]), RET_KILL_PROCESS);
@@ -358,7 +365,7 @@ mod tests {
     #[test]
     fn every_jump_stays_inside_the_program() {
         for profile in [Profile::Standard, Profile::Strict] {
-            let p = compile(&Seccomp { profile, ..Seccomp::default() });
+            let p = compile(&Seccomp { profile, ..Seccomp::default() }, false);
             let n = p.instructions().len();
             assert!(n < 4096);
             for (i, ins) in p.instructions().iter().enumerate() {
@@ -376,6 +383,16 @@ mod tests {
     }
 
     #[test]
+    fn memfd_create_follows_exec_writable() {
+        let off = compile(&Seccomp::default(), false);
+        let on = compile(&Seccomp::default(), true);
+        assert_eq!(verdict(&off, libc::SYS_memfd_create, [0; 6]), EPERM_RET);
+        assert_eq!(verdict(&on, libc::SYS_memfd_create, [0; 6]), RET_ALLOW);
+        let allowed = compile(&Seccomp { allow: vec!["memfd_create".into()], ..Seccomp::default() }, false);
+        assert_eq!(verdict(&allowed, libc::SYS_memfd_create, [0; 6]), RET_ALLOW);
+    }
+
+    #[test]
     fn names_resolve() {
         assert_eq!(syscall_number("read"), Some(libc::SYS_read));
         assert_eq!(syscall_number("ptrace"), Some(libc::SYS_ptrace));
@@ -390,8 +407,8 @@ mod tests {
                 profile: if strict { Profile::Strict } else { Profile::Standard },
                 ..Seccomp::default()
             };
-            let p = compile(&policy);
-            let names = allowed_names(&policy);
+            let p = compile(&policy, false);
+            let names = allowed_names(&policy, false);
             let known: std::collections::HashMap<u32, &str> = [BASE, NET, FORKS, SPECIAL, EXTRA]
                 .into_iter().flatten().map(|(n, nr)| (*nr as u32, *n)).collect();
             let got = run(p.instructions(), AUDIT_ARCH_X86_64, nr, [0; 6]);
@@ -407,7 +424,7 @@ mod tests {
 
         #[test]
         fn x32_and_foreign_arch_always_die(nr in any::<u32>(), arch in any::<u32>(), a0 in any::<u64>()) {
-            let p = compile(&Seccomp::default());
+            let p = compile(&Seccomp::default(), false);
             let got = run(p.instructions(), arch, nr, [a0; 6]);
             if arch != AUDIT_ARCH_X86_64 || nr >= X32_BIT {
                 prop_assert_eq!(got, RET_KILL_PROCESS);

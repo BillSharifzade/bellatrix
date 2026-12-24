@@ -2,7 +2,7 @@
 //! skip when user namespaces are not available.
 
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Serialize;
@@ -22,14 +22,11 @@ pub struct Capabilities {
     pub landlock_abi: Option<u32>,
     /// A delegated cgroup parent, or why there is none.
     pub cgroup: Result<PathBuf, String>,
-    /// Whether the kernel accepts 32-bit `int 0x80` entry (the siege tests
-    /// that the filter stops it).
-    pub ia32_emulation: bool,
 }
 
 /// Tries to create every namespace in a throwaway process.
-fn check_namespaces() -> Result<(), String> {
-    let out = Command::new("/proc/self/exe")
+fn check_namespaces(helper: &Path) -> Result<(), String> {
+    let out = Command::new(helper)
         .arg0("bellatrix-check")
         .arg(INTERNAL_ARG)
         .arg("userns-check")
@@ -65,21 +62,26 @@ pub(crate) fn namespace_check_main() -> i32 {
     }
 }
 
-/// Probes the host.
+/// Probes the host, using the running binary as the check process.
 pub fn detect() -> Capabilities {
+    detect_with(Path::new("/proc/self/exe"))
+}
+
+/// Probes the host, starting `helper` (a bellatrix binary) for the namespace
+/// check. Programs whose own `main` is not bellatrix pass the path of one.
+pub fn detect_with(helper: &Path) -> Capabilities {
     Capabilities {
         kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
-        namespaces: check_namespaces(),
+        namespaces: check_namespaces(helper),
         landlock_abi: sys::landlock_abi(),
         cgroup: cgroup::find_parent(),
-        ia32_emulation: std::fs::read_to_string("/proc/sys/abi/vsyscall32").is_ok()
-            || std::path::Path::new("/proc/sys/abi").exists(),
     }
 }
 
-/// True if sandboxes can run here. Tests call this to decide whether to skip.
-pub fn namespaces_available() -> Result<(), String> {
-    check_namespaces()
+/// `Ok` if sandboxes can run here, else the reason. Tests call this to decide
+/// whether to skip.
+pub fn namespaces_available(helper: &Path) -> Result<(), String> {
+    check_namespaces(helper)
 }

@@ -425,7 +425,7 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
     if ctx.off(Layer::Seccomp) {
         ctx.layer(Layer::Seccomp, LayerState::Disabled, "");
     } else {
-        let prog = seccomp::compile(&p.seccomp);
+        let prog = seccomp::compile(&p.seccomp, p.filesystem.exec_writable);
         sys::seccomp_install(prog.instructions()).map_err(SetupError::from(Layer::Seccomp))?;
         ctx.layer(
             Layer::Seccomp,
