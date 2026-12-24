@@ -9,7 +9,11 @@ use crate::rootfs;
 use crate::seccomp;
 
 fn list(paths: &[std::path::PathBuf]) -> String {
-    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Describes `policy` in words. Paths are resolved against this machine, and
@@ -30,15 +34,49 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     );
 
     let _ = writeln!(s, "FILES");
-    let _ = writeln!(s, "  It starts with an empty root and sees only these paths:");
+    let _ = writeln!(
+        s,
+        "  It starts with an empty root and sees only these paths:"
+    );
     match rootfs::plan(policy) {
         Ok(layout) => {
-            let ro: Vec<_> = layout.binds.iter().filter(|b| !b.writable).map(|b| b.path.clone()).collect();
-            let rw: Vec<_> = layout.binds.iter().filter(|b| b.writable).map(|b| b.path.clone()).collect();
-            let _ = writeln!(s, "    read-only   {}", if ro.is_empty() { "(none)".into() } else { list(&ro) });
-            let _ = writeln!(s, "    read-write  {}", if rw.is_empty() { "(none)".into() } else { list(&rw) });
+            let ro: Vec<_> = layout
+                .binds
+                .iter()
+                .filter(|b| !b.writable)
+                .map(|b| b.path.clone())
+                .collect();
+            let rw: Vec<_> = layout
+                .binds
+                .iter()
+                .filter(|b| b.writable)
+                .map(|b| b.path.clone())
+                .collect();
+            let _ = writeln!(
+                s,
+                "    read-only   {}",
+                if ro.is_empty() {
+                    "(none)".into()
+                } else {
+                    list(&ro)
+                }
+            );
+            let _ = writeln!(
+                s,
+                "    read-write  {}",
+                if rw.is_empty() {
+                    "(none)".into()
+                } else {
+                    list(&rw)
+                }
+            );
             for a in &layout.aliases {
-                let _ = writeln!(s, "    symlink     {} -> {}", a.link.display(), a.target.display());
+                let _ = writeln!(
+                    s,
+                    "    symlink     {} -> {}",
+                    a.link.display(),
+                    a.target.display()
+                );
             }
         }
         Err(e) => {
@@ -46,19 +84,36 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
             warnings.push(format!("the policy cannot run here: {e}"));
         }
     }
-    let exec = if policy.filesystem.exec_writable { "and programs can be run from it" } else { "and programs cannot be run from it" };
-    let _ = writeln!(s, "    /tmp        in memory, {} {exec}", policy.filesystem.tmp_size);
+    let exec = if policy.filesystem.exec_writable {
+        "and programs can be run from it"
+    } else {
+        "and programs cannot be run from it"
+    };
+    let _ = writeln!(
+        s,
+        "    /tmp        in memory, {} {exec}",
+        policy.filesystem.tmp_size
+    );
     let _ = writeln!(s, "    /dev        null, zero, full, random, urandom");
     match policy.filesystem.proc {
         ProcMode::Minimal => {
-            let _ = writeln!(s, "    /proc       process entries only (no /proc/sys, no host-wide files)");
+            let _ = writeln!(
+                s,
+                "    /proc       process entries only (no /proc/sys, no host-wide files)"
+            );
         }
         ProcMode::None => {
             let _ = writeln!(s, "    /proc       not mounted");
         }
     }
-    let _ = writeln!(s, "  Nothing else exists for it: not your home directory, /etc, /sys or the real /tmp.");
-    let _ = writeln!(s, "  Landlock enforces the same list a second time, so a mistake in the mounts is not enough.");
+    let _ = writeln!(
+        s,
+        "  Nothing else exists for it: not your home directory, /etc, /sys or the real /tmp."
+    );
+    let _ = writeln!(
+        s,
+        "  Landlock enforces the same list a second time, so a mistake in the mounts is not enough."
+    );
     if policy.filesystem.exec_writable {
         warnings.push("exec_writable lets the program run code it wrote itself".into());
     }
@@ -69,13 +124,22 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     let _ = writeln!(s, "\nNETWORK");
     match policy.network.mode {
         NetMode::None => {
-            let _ = writeln!(s, "  None. A new network namespace with no interfaces up: it cannot reach the internet, other machines,\n  or services on this machine, including Unix sockets and abstract sockets.");
+            let _ = writeln!(
+                s,
+                "  None. A new network namespace with no interfaces up: it cannot reach the internet, other machines,\n  or services on this machine, including Unix sockets and abstract sockets."
+            );
         }
         NetMode::Loopback => {
-            let _ = writeln!(s, "  Loopback only. The program and its children can talk to each other on 127.0.0.1; nothing leaves the sandbox.");
+            let _ = writeln!(
+                s,
+                "  Loopback only. The program and its children can talk to each other on 127.0.0.1; nothing leaves the sandbox."
+            );
         }
         NetMode::Host => {
-            let _ = writeln!(s, "  The host's network, unchanged. It can reach everything this machine can, including services on loopback.");
+            let _ = writeln!(
+                s,
+                "  The host's network, unchanged. It can reach everything this machine can, including services on loopback."
+            );
             warnings.push("network = \"host\" removes the network isolation entirely".into());
         }
     }
@@ -83,11 +147,28 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     let _ = writeln!(s, "\nLIMITS");
     let l = &policy.limits;
     let cg = cgroup::find_parent();
-    let via = |cgroup_word: &str, rlimit_word: &str| if cg.is_ok() { cgroup_word.to_string() } else { rlimit_word.to_string() };
-    let _ = writeln!(s, "  Wall clock  {}; then the program and everything it started are killed", policy.process.timeout);
+    let via = |cgroup_word: &str, rlimit_word: &str| {
+        if cg.is_ok() {
+            cgroup_word.to_string()
+        } else {
+            rlimit_word.to_string()
+        }
+    };
+    let _ = writeln!(
+        s,
+        "  Wall clock  {}; then the program and everything it started are killed",
+        policy.process.timeout
+    );
     match l.memory {
         Some(m) => {
-            let _ = writeln!(s, "  Memory      {m} ({})", via("cgroup memory.max here", "RLIMIT_AS here: limits address space, not resident memory"));
+            let _ = writeln!(
+                s,
+                "  Memory      {m} ({})",
+                via(
+                    "cgroup memory.max here",
+                    "RLIMIT_AS here: limits address space, not resident memory"
+                )
+            );
             if cg.is_err() {
                 warnings.push("no delegated cgroup on this machine: the memory limit falls back to RLIMIT_AS, which counts address space".into());
             }
@@ -98,7 +179,11 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     }
     match l.pids {
         Some(n) => {
-            let _ = writeln!(s, "  Processes   at most {n} ({})", via("cgroup pids.max here", "RLIMIT_NPROC here"));
+            let _ = writeln!(
+                s,
+                "  Processes   at most {n} ({})",
+                via("cgroup pids.max here", "RLIMIT_NPROC here")
+            );
         }
         None => {
             let _ = writeln!(s, "  Processes   not limited");
@@ -113,9 +198,16 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     if let Some(n) = l.open_files {
         let _ = writeln!(s, "  Open files  at most {n}");
     }
-    let _ = writeln!(s, "  Output      kept up to {} per stream when captured", l.output);
+    let _ = writeln!(
+        s,
+        "  Output      kept up to {} per stream when captured",
+        l.output
+    );
     if policy.require.cgroup {
-        let _ = writeln!(s, "  The policy requires cgroup v2: without it the program does not start.");
+        let _ = writeln!(
+            s,
+            "  The policy requires cgroup v2: without it the program does not start."
+        );
     }
 
     let _ = writeln!(s, "\nSYSTEM CALLS");
@@ -125,7 +217,10 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
         Profile::Strict => "strict: no sockets and no new processes, threads only",
     };
     let _ = writeln!(s, "  {} allowed by name ({profile}).", allowed.len());
-    let _ = writeln!(s, "  Refused: mount, ptrace, bpf, io_uring, keyctl, namespace changes, module loading, memfd_create, 32-bit and x32 entry.");
+    let _ = writeln!(
+        s,
+        "  Refused: mount, ptrace, bpf, io_uring, keyctl, namespace changes, module loading, memfd_create, 32-bit and x32 entry."
+    );
     let how = match policy.seccomp.on_violation {
         Violation::Errno => "A refused call returns EPERM.",
         Violation::Kill => "A refused call kills the program with SIGSYS.",
@@ -133,7 +228,10 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     let _ = writeln!(s, "  {how}");
     if !policy.seccomp.allow.is_empty() {
         let _ = writeln!(s, "  Extra allowed: {}", policy.seccomp.allow.join(", "));
-        warnings.push(format!("seccomp.allow adds {}", policy.seccomp.allow.join(", ")));
+        warnings.push(format!(
+            "seccomp.allow adds {}",
+            policy.seccomp.allow.join(", ")
+        ));
     }
     if !policy.seccomp.deny.is_empty() {
         let _ = writeln!(s, "  Extra denied: {}", policy.seccomp.deny.join(", "));
@@ -144,14 +242,26 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
     vars.extend(policy.process.env.keys().cloned());
     vars.sort();
     vars.dedup();
-    let _ = writeln!(s, "  The environment is rebuilt, not inherited. It holds: {}.", vars.join(", "));
+    let _ = writeln!(
+        s,
+        "  The environment is rebuilt, not inherited. It holds: {}.",
+        vars.join(", ")
+    );
     if !policy.process.inherit_env.is_empty() {
-        let _ = writeln!(s, "  Copied from yours: {}.", policy.process.inherit_env.join(", "));
+        let _ = writeln!(
+            s,
+            "  Copied from yours: {}.",
+            policy.process.inherit_env.join(", ")
+        );
     }
-    let _ = writeln!(s, "  Every file descriptor except 0, 1 and 2 is closed. Standard input is {}.", match policy.process.stdin {
-        Stdin::Null => "/dev/null",
-        Stdin::Inherit => "yours",
-    });
+    let _ = writeln!(
+        s,
+        "  Every file descriptor except 0, 1 and 2 is closed. Standard input is {}.",
+        match policy.process.stdin {
+            Stdin::Null => "/dev/null",
+            Stdin::Inherit => "yours",
+        }
+    );
     if policy.process.stdin == Stdin::Inherit {
         warnings.push("stdin is inherited: the program can read what you type or pipe in".into());
     }

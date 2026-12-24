@@ -13,7 +13,11 @@ fn sandbox(policy: Policy) -> Sandbox {
 }
 
 fn run_ok(policy: Policy, argv: &[&str]) -> bellatrix::Outcome {
-    sandbox(policy).command(argv.iter().copied()).capture_output().run().expect("sandbox run")
+    sandbox(policy)
+        .command(argv.iter().copied())
+        .capture_output()
+        .run()
+        .expect("sandbox run")
 }
 
 #[test]
@@ -25,15 +29,31 @@ fn a_normal_run_reports_every_layer() {
     assert_eq!(r.exit_code, Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("uid=1000"));
     for layer in Layer::ALL {
-        let l = r.layer(layer).unwrap_or_else(|| panic!("{layer} missing from the report"));
+        let l = r
+            .layer(layer)
+            .unwrap_or_else(|| panic!("{layer} missing from the report"));
         assert!(
             !matches!(l.state, LayerState::Disabled | LayerState::Unavailable),
             "{layer}: {:?}",
             l.state
         );
     }
-    for must in [Layer::UserNs, Layer::MountNs, Layer::PidNs, Layer::NetNs, Layer::Landlock, Layer::Seccomp, Layer::NoNewPrivs, Layer::Caps, Layer::FdClose] {
-        assert_eq!(r.layer(must).map(|l| l.state), Some(LayerState::Active), "{must}");
+    for must in [
+        Layer::UserNs,
+        Layer::MountNs,
+        Layer::PidNs,
+        Layer::NetNs,
+        Layer::Landlock,
+        Layer::Seccomp,
+        Layer::NoNewPrivs,
+        Layer::Caps,
+        Layer::FdClose,
+    ] {
+        assert_eq!(
+            r.layer(must).map(|l| l.state),
+            Some(LayerState::Active),
+            "{must}"
+        );
     }
     assert!(r.wall_ms > 0.0 && r.peak_memory_bytes.is_some());
 }
@@ -57,13 +77,30 @@ fn the_environment_is_rebuilt_not_inherited() {
     let mut p = Policy::default();
     p.process.env.insert("KEPT".into(), "yes".into());
     p.process.inherit_env = vec!["PASSED".into()];
-    let secret = [("PASSED".to_string(), "p".to_string()), ("HIDDEN".to_string(), "h".to_string())];
-    let out = sandbox(p).command([env.as_str()]).capture_output().ambient_env(secret).run().expect("run");
-    let mut lines: Vec<_> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect();
+    let secret = [
+        ("PASSED".to_string(), "p".to_string()),
+        ("HIDDEN".to_string(), "h".to_string()),
+    ];
+    let out = sandbox(p)
+        .command([env.as_str()])
+        .capture_output()
+        .ambient_env(secret)
+        .run()
+        .expect("run");
+    let mut lines: Vec<_> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
     lines.sort();
     assert_eq!(
         lines,
-        ["HOME=/tmp", "KEPT=yes", "LANG=C.UTF-8", "PASSED=p", "PATH=/usr/local/bin:/usr/bin:/bin"]
+        [
+            "HOME=/tmp",
+            "KEPT=yes",
+            "LANG=C.UTF-8",
+            "PASSED=p",
+            "PATH=/usr/local/bin:/usr/bin:/bin"
+        ]
     );
 }
 
@@ -77,7 +114,11 @@ fn the_timeout_kills_the_whole_tree() {
     let out = run_ok(p, &[&sh, "-c", "sleep 30 & sleep 30 & wait"]);
     assert!(out.report.timed_out);
     assert_eq!(out.report.shell_status(), 124);
-    assert!(started.elapsed().as_secs() < 6, "took {:?}", started.elapsed());
+    assert!(
+        started.elapsed().as_secs() < 6,
+        "took {:?}",
+        started.elapsed()
+    );
     assert!(out.report.limits_hit.contains(&"timeout".to_string()));
 }
 
@@ -96,8 +137,14 @@ fn captured_output_is_bounded() {
 #[test]
 fn a_missing_program_means_no_start() {
     sandboxed!("a_missing_program_means_no_start");
-    let err = sandbox(Policy::default()).command(["/no/such/program"]).run().unwrap_err();
-    assert!(matches!(&err, Error::Setup(e) if e.layer == "exec"), "{err}");
+    let err = sandbox(Policy::default())
+        .command(["/no/such/program"])
+        .run()
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Setup(e) if e.layer == "exec"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -117,7 +164,10 @@ fn a_missing_policy_path_means_no_start() {
     let mut p = Policy::default();
     p.filesystem.read.push("/definitely/not/here".into());
     let err = sandbox(p).command([t.as_str()]).run().unwrap_err();
-    assert!(matches!(&err, Error::Setup(e) if e.layer == "mount_ns"), "{err}");
+    assert!(
+        matches!(&err, Error::Setup(e) if e.layer == "mount_ns"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -140,8 +190,14 @@ fn a_bind_source_swapped_before_the_mount_means_no_start() {
         }))
         .run()
         .unwrap_err();
-    assert!(matches!(&err, Error::Setup(e) if e.layer == "bind_check"), "{err}");
-    assert!(!other.join("ran").exists(), "the program ran against the swapped directory");
+    assert!(
+        matches!(&err, Error::Setup(e) if e.layer == "bind_check"),
+        "{err}"
+    );
+    assert!(
+        !other.join("ran").exists(),
+        "the program ran against the swapped directory"
+    );
 }
 
 #[test]
@@ -153,16 +209,30 @@ fn landlock_and_the_mounts_each_hide_a_host_file() {
     std::fs::write(&secret, "decoy").unwrap();
     let path = secret.to_str().unwrap().to_string();
     let attempt = |off: &[Layer]| {
-        let mut sb = sandbox(Policy::default()).command([cat.as_str(), path.as_str()]).capture_output();
+        let mut sb = sandbox(Policy::default())
+            .command([cat.as_str(), path.as_str()])
+            .capture_output();
         for l in off {
             sb = sb.disable(*l);
         }
         String::from_utf8_lossy(&sb.run().expect("run").stdout).into_owned()
     };
     assert_eq!(attempt(&[]), "");
-    assert_eq!(attempt(&[Layer::MountNs]), "", "Landlock alone must stop it");
-    assert_eq!(attempt(&[Layer::Landlock]), "", "the mount namespace alone must stop it");
-    assert_eq!(attempt(&[Layer::MountNs, Layer::Landlock]), "decoy", "the control must succeed");
+    assert_eq!(
+        attempt(&[Layer::MountNs]),
+        "",
+        "Landlock alone must stop it"
+    );
+    assert_eq!(
+        attempt(&[Layer::Landlock]),
+        "",
+        "the mount namespace alone must stop it"
+    );
+    assert_eq!(
+        attempt(&[Layer::MountNs, Layer::Landlock]),
+        "decoy",
+        "the control must succeed"
+    );
 }
 
 #[test]
@@ -177,7 +247,11 @@ fn the_memory_limit_kills_with_a_cgroup() {
     p.process.timeout = bellatrix::policy::Span(std::time::Duration::from_secs(20));
     let out = run_ok(p, &[&tail, "/dev/zero"]);
     assert_eq!(out.report.limit_backends["memory"], "cgroup");
-    assert!(out.report.limits_hit.contains(&"memory".to_string()), "{:?}", out.report);
+    assert!(
+        out.report.limits_hit.contains(&"memory".to_string()),
+        "{:?}",
+        out.report
+    );
     assert_eq!(out.report.signal.as_deref(), Some("SIGKILL"));
     assert!(out.report.peak_memory_bytes.unwrap_or(0) <= 25 << 20);
 }
@@ -188,12 +262,21 @@ fn without_a_cgroup_limits_fall_back_to_rlimits_and_say_so() {
     let Some(tail) = tool("tail") else { return };
     let mut p = Policy::default();
     p.limits.memory = Some(bellatrix::policy::Size(64 << 20));
-    let out = sandbox(p).use_cgroup(false).command([tail.as_str(), "/dev/zero"]).capture_output().run().unwrap();
+    let out = sandbox(p)
+        .use_cgroup(false)
+        .command([tail.as_str(), "/dev/zero"])
+        .capture_output()
+        .run()
+        .unwrap();
     let r = out.report;
     assert!(!r.cgroup.used);
     assert_eq!(r.limit_backends["memory"], "rlimit");
     assert_eq!(r.limit_backends["pids"], "rlimit");
-    assert_ne!(r.exit_code, Some(0), "tail should fail when it cannot allocate");
+    assert_ne!(
+        r.exit_code,
+        Some(0),
+        "tail should fail when it cannot allocate"
+    );
     assert_eq!(r.peak_memory_source.as_deref(), Some("rusage"));
 }
 
@@ -203,8 +286,15 @@ fn requiring_a_cgroup_that_is_unavailable_means_no_start() {
     let Some(t) = tool("true") else { return };
     let mut p = Policy::default();
     p.require.cgroup = true;
-    let err = sandbox(p).use_cgroup(false).command([t.as_str()]).run().unwrap_err();
-    assert!(matches!(&err, Error::Setup(e) if e.layer == "cgroup"), "{err}");
+    let err = sandbox(p)
+        .use_cgroup(false)
+        .command([t.as_str()])
+        .run()
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Setup(e) if e.layer == "cgroup"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -215,14 +305,22 @@ fn the_cpu_limit_is_reported() {
     p.limits.cpu_time = Some(bellatrix::policy::Span(std::time::Duration::from_secs(1)));
     p.process.timeout = bellatrix::policy::Span(std::time::Duration::from_secs(20));
     let out = run_ok(p, &[&sh, "-c", "while :; do :; done"]);
-    assert!(out.report.limits_hit.contains(&"cpu_time".to_string()), "{:?}", out.report.limits_hit);
+    assert!(
+        out.report.limits_hit.contains(&"cpu_time".to_string()),
+        "{:?}",
+        out.report.limits_hit
+    );
     assert!(!out.report.timed_out);
 }
 
 // ---- the command line
 
 fn cli(args: &[&str]) -> std::process::Output {
-    Command::new(BIN).args(args).stdin(Stdio::null()).output().expect("run bellatrix")
+    Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run bellatrix")
 }
 
 #[test]
@@ -242,9 +340,17 @@ fn cli_writes_a_json_report() {
     let Some(t) = tool("true") else { return };
     let dir = temp("report");
     let file = dir.join("r.json");
-    let out = cli(&["run", "--quiet", "--report", file.to_str().unwrap(), "--", &t]);
+    let out = cli(&[
+        "run",
+        "--quiet",
+        "--report",
+        file.to_str().unwrap(),
+        "--",
+        &t,
+    ]);
     assert!(out.status.success());
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(v["outcome"], "exited");
     assert!(v["layers"].as_array().unwrap().len() >= 23);
     assert!(v["limit_backends"]["memory"].is_string());
@@ -255,7 +361,13 @@ fn cli_rejects_a_policy_with_an_unknown_key() {
     let dir = temp("badpolicy");
     let file = dir.join("p.toml");
     std::fs::write(&file, "[process]\ntimeuot = \"5s\"\n").unwrap();
-    let out = cli(&["run", "--policy", file.to_str().unwrap(), "--", "/usr/bin/true"]);
+    let out = cli(&[
+        "run",
+        "--policy",
+        file.to_str().unwrap(),
+        "--",
+        "/usr/bin/true",
+    ]);
     assert_eq!(out.status.code(), Some(125));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("timeuot"), "{err}");
@@ -273,7 +385,14 @@ fn cli_explain_describes_the_init_template() {
     let out = cli(&["explain", file.to_str().unwrap()]);
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    for needle in ["FILES", "NETWORK", "None.", "LIMITS", "SYSTEM CALLS", "uid 1000"] {
+    for needle in [
+        "FILES",
+        "NETWORK",
+        "None.",
+        "LIMITS",
+        "SYSTEM CALLS",
+        "uid 1000",
+    ] {
         assert!(text.contains(needle), "missing {needle}:\n{text}");
     }
 }

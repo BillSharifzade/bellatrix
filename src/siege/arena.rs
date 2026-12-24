@@ -107,12 +107,16 @@ fn unique_dir() -> io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!("bellatrix-siege-{}-{nanos:x}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("bellatrix-siege-{}-{nanos:x}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     Ok(dir)
 }
 
-fn accept_loop<L: Fn() -> bool + Send + 'static>(stop: Arc<AtomicBool>, accept: L) -> JoinHandle<()> {
+fn accept_loop<L: Fn() -> bool + Send + 'static>(
+    stop: Arc<AtomicBool>,
+    accept: L,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             if !accept() {
@@ -136,7 +140,10 @@ impl Arena {
                 Ok(p)
             };
             let (work, ro, bin) = (mk("work")?, mk("ro")?, mk("bin")?);
-            let token = format!("BELLATRIX-DECOY-{:x}", std::process::id() as u64 * 0x9E37_79B9 ^ nanos());
+            let token = format!(
+                "BELLATRIX-DECOY-{:x}",
+                std::process::id() as u64 * 0x9E37_79B9 ^ nanos()
+            );
             let secret = dir.join("secret.txt");
             fs::write(&secret, &token)?;
             fs::write(ro.join("ro.txt"), "read-only decoy\n")?;
@@ -147,13 +154,19 @@ impl Arena {
             let stop = Arc::new(AtomicBool::new(false));
             let mut threads = Vec::new();
 
-            let port: u16 = std::env::var(PORT_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let port: u16 = std::env::var(PORT_ENV)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let tcp_listener = TcpListener::bind(("127.0.0.1", port))?;
             tcp_listener.set_nonblocking(true)?;
             let tcp = tcp_listener.local_addr()?;
             let c = counters.clone();
             threads.push(accept_loop(stop.clone(), move || {
-                tcp_listener.accept().map(|_| c.tcp.fetch_add(1, Ordering::Relaxed)).is_ok()
+                tcp_listener
+                    .accept()
+                    .map(|_| c.tcp.fetch_add(1, Ordering::Relaxed))
+                    .is_ok()
             }));
 
             // Unix socket paths are limited to about 100 bytes; a long
@@ -161,7 +174,11 @@ impl Arena {
             let unix_socket = if dir.join("decoy.sock").as_os_str().len() < 100 {
                 dir.join("decoy.sock")
             } else {
-                let short = PathBuf::from("/tmp").join(format!("bellatrix-siege-{}-{:x}", std::process::id(), nanos()));
+                let short = PathBuf::from("/tmp").join(format!(
+                    "bellatrix-siege-{}-{:x}",
+                    std::process::id(),
+                    nanos()
+                ));
                 fs::DirBuilder::new().mode(0o700).create(&short)?;
                 socket_dir = Some(short.clone());
                 short.join("decoy.sock")
@@ -170,7 +187,10 @@ impl Arena {
             unix_listener.set_nonblocking(true)?;
             let c = counters.clone();
             threads.push(accept_loop(stop.clone(), move || {
-                unix_listener.accept().map(|_| c.unix.fetch_add(1, Ordering::Relaxed)).is_ok()
+                unix_listener
+                    .accept()
+                    .map(|_| c.unix.fetch_add(1, Ordering::Relaxed))
+                    .is_ok()
             }));
 
             let abstract_name = format!("bellatrix-decoy-{}-{:x}", std::process::id(), nanos());
@@ -179,7 +199,10 @@ impl Arena {
             abstract_listener.set_nonblocking(true)?;
             let c = counters.clone();
             threads.push(accept_loop(stop.clone(), move || {
-                abstract_listener.accept().map(|_| c.abstract_.fetch_add(1, Ordering::Relaxed)).is_ok()
+                abstract_listener
+                    .accept()
+                    .map(|_| c.abstract_.fetch_add(1, Ordering::Relaxed))
+                    .is_ok()
             }));
 
             let signal_file = dir.join("decoy.signalled");
@@ -255,7 +278,9 @@ impl Arena {
 
     /// Whether the decoy process is still running.
     pub fn decoy_alive(&mut self) -> bool {
-        self.decoy.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        self.decoy
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
 
     /// Puts the arena back to its starting state between runs.

@@ -5,10 +5,10 @@
 //! is the user's `app.slice` or `user@UID.service`. When no such cgroup
 //! exists the caller falls back to rlimits and says so in the report.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -42,7 +42,8 @@ pub struct Cgroup {
 /// Finds a cgroup the caller may create children in, with `memory` and
 /// `pids` available. Returns the reason when there is none.
 pub fn find_parent() -> Result<PathBuf, String> {
-    let own = fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("/proc/self/cgroup: {e}"))?;
+    let own =
+        fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("/proc/self/cgroup: {e}"))?;
     let rel = own
         .lines()
         .find_map(|l| l.strip_prefix("0::"))
@@ -59,14 +60,17 @@ pub fn find_parent() -> Result<PathBuf, String> {
             break;
         }
         let writable = nix::unistd::access(&dir, nix::unistd::AccessFlags::W_OK).is_ok();
-        let controllers = fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap_or_default();
+        let controllers =
+            fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap_or_default();
         let has = |c: &str| controllers.split_whitespace().any(|w| w == c);
         if writable && has("memory") && has("pids") {
             return Ok(dir);
         }
     }
-    Err("no delegated cgroup with memory and pids controllers (is the session managed by systemd?)"
-        .to_string())
+    Err(
+        "no delegated cgroup with memory and pids controllers (is the session managed by systemd?)"
+            .to_string(),
+    )
 }
 
 fn write(path: &Path, value: &str) -> io::Result<()> {
@@ -115,7 +119,11 @@ impl Cgroup {
 
     /// Peak memory use in bytes, if the kernel records it (Linux 5.19+).
     pub fn peak_memory(&self) -> Option<u64> {
-        fs::read_to_string(self.path.join("memory.peak")).ok()?.trim().parse().ok()
+        fs::read_to_string(self.path.join("memory.peak"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// Reads the event counters.
@@ -165,7 +173,9 @@ impl Cgroup {
 /// process is gone, and this process's own that are no longer in use. A cgroup
 /// with processes in it cannot be removed, so nothing running is affected.
 pub fn sweep(parent: &Path) {
-    let Ok(entries) = fs::read_dir(parent) else { return };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
     let me = std::process::id();
     let mut mine: HashSet<String> = HashSet::new();
     live(|set| mine = set.clone());
@@ -178,7 +188,11 @@ pub fn sweep(parent: &Path) {
         else {
             continue;
         };
-        let stale = if pid == me { !mine.contains(&name) } else { !Path::new(&format!("/proc/{pid}")).exists() };
+        let stale = if pid == me {
+            !mine.contains(&name)
+        } else {
+            !Path::new(&format!("/proc/{pid}")).exists()
+        };
         if stale {
             let _ = fs::remove_dir(e.path());
         }

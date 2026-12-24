@@ -252,10 +252,7 @@ pub(super) const NET: &[(&str, i64)] = &[
     ("getsockopt", libc::SYS_getsockopt),
 ];
 
-pub(super) const FORKS: &[(&str, i64)] = &[
-    ("fork", libc::SYS_fork),
-    ("vfork", libc::SYS_vfork),
-];
+pub(super) const FORKS: &[(&str, i64)] = &[("fork", libc::SYS_fork), ("vfork", libc::SYS_vfork)];
 
 pub(super) const SPECIAL: &[(&str, i64)] = &[
     ("clone", libc::SYS_clone),
@@ -343,4 +340,3 @@ pub(super) const EXTRA: &[(&str, i64)] = &[
     ("capset", libc::SYS_capset),
     ("lookup_dcookie", libc::SYS_lookup_dcookie),
 ];
-

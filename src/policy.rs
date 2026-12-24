@@ -142,7 +142,9 @@ impl FromStr for Span {
         if num.is_empty() || num.len() > 12 {
             return Err(format!("`{s}` is not a duration such as 10s"));
         }
-        let n: u64 = num.parse().map_err(|_| format!("`{s}` is not a duration"))?;
+        let n: u64 = num
+            .parse()
+            .map_err(|_| format!("`{s}` is not a duration"))?;
         let ms: u64 = match unit.trim() {
             "ms" => 1,
             "s" => 1000,
@@ -434,12 +436,18 @@ impl Policy {
         }
         check_abs("process.cwd", &p.cwd)?;
         if p.env.len() > MAX_ENV || p.inherit_env.len() > MAX_ENV {
-            return Err(invalid("process.env", format!("at most {MAX_ENV} variables")));
+            return Err(invalid(
+                "process.env",
+                format!("at most {MAX_ENV} variables"),
+            ));
         }
         for (k, v) in &p.env {
             check_env_name("process.env", k)?;
             if v.len() > MAX_ENV_VALUE || v.contains('\0') {
-                return Err(invalid(format!("process.env.{k}"), "value is too long or has a NUL"));
+                return Err(invalid(
+                    format!("process.env.{k}"),
+                    "value is too long or has a NUL",
+                ));
             }
         }
         for k in &p.inherit_env {
@@ -447,14 +455,23 @@ impl Policy {
         }
         if p.hostname.is_empty()
             || p.hostname.len() > 63
-            || !p.hostname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !p
+                .hostname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(invalid("process.hostname", "1 to 63 letters, digits or dashes"));
+            return Err(invalid(
+                "process.hostname",
+                "1 to 63 letters, digits or dashes",
+            ));
         }
 
         let f = &self.filesystem;
         if f.read.len() > MAX_PATHS || f.write.len() > MAX_PATHS {
-            return Err(invalid("filesystem", format!("at most {MAX_PATHS} paths per list")));
+            return Err(invalid(
+                "filesystem",
+                format!("at most {MAX_PATHS} paths per list"),
+            ));
         }
         for (key, list) in [("filesystem.read", &f.read), ("filesystem.write", &f.write)] {
             for (i, path) in list.iter().enumerate() {
@@ -506,12 +523,18 @@ impl Policy {
 fn check_abs(key: &str, path: &Path) -> Result<(), PolicyError> {
     let s = path.as_os_str().as_encoded_bytes();
     if !path.is_absolute() {
-        return Err(invalid(key, format!("`{}` is not an absolute path", path.display())));
+        return Err(invalid(
+            key,
+            format!("`{}` is not an absolute path", path.display()),
+        ));
     }
     if s.len() > 4000 || s.contains(&0) {
         return Err(invalid(key, "path is too long or has a NUL byte"));
     }
-    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(invalid(key, format!("`{}` contains `..`", path.display())));
     }
     Ok(())
@@ -525,7 +548,10 @@ fn check_env_name(key: &str, name: &str) -> Result<(), PolicyError> {
     if ok {
         Ok(())
     } else {
-        Err(invalid(key, format!("`{name}` is not a valid variable name")))
+        Err(invalid(
+            key,
+            format!("`{name}` is not a valid variable name"),
+        ))
     }
 }
 
@@ -612,7 +638,10 @@ cgroup = true
         assert!("1X".parse::<Size>().is_err());
         assert!("-1".parse::<Size>().is_err());
         assert!("9999999999T".parse::<Size>().is_err());
-        assert_eq!("250ms".parse::<Span>().unwrap().0, Duration::from_millis(250));
+        assert_eq!(
+            "250ms".parse::<Span>().unwrap().0,
+            Duration::from_millis(250)
+        );
         assert_eq!("2m".parse::<Span>().unwrap().0, Duration::from_secs(120));
         assert!("25h".parse::<Span>().is_err());
         assert!("5".parse::<Span>().is_err());

@@ -122,20 +122,32 @@ fn summary_line(r: &Report, color: bool) -> String {
         RunOutcome::Signaled => format!("killed by {}", r.signal.as_deref().unwrap_or("a signal")),
         RunOutcome::TimedOut => "timed out".to_string(),
     };
-    let active = r.layers.iter().filter(|l| l.state == LayerState::Active).count();
+    let active = r
+        .layers
+        .iter()
+        .filter(|l| l.state == LayerState::Active)
+        .count();
     let mut parts = vec![how, format!("{:.0} ms", r.wall_ms)];
     if let Some(p) = r.peak_memory_bytes {
         parts.push(format!("peak {}", human_bytes(p)));
     }
     parts.push(format!(
         "{active} layers active, limits via {}",
-        if r.cgroup.used { "cgroup v2" } else { "rlimits" }
+        if r.cgroup.used {
+            "cgroup v2"
+        } else {
+            "rlimits"
+        }
     ));
     if !r.limits_hit.is_empty() {
         parts.push(format!("limit hit: {}", r.limits_hit.join(", ")));
     }
     let text = format!("bellatrix  {}", parts.join(" · "));
-    if color { format!("\x1b[2m{text}\x1b[0m") } else { text }
+    if color {
+        format!("\x1b[2m{text}\x1b[0m")
+    } else {
+        text
+    }
 }
 
 fn run_command(
@@ -189,7 +201,8 @@ fn doctor(json: bool) -> ExitCode {
         );
         line(
             "landlock",
-            c.landlock_abi.map_or("not available".into(), |v| format!("ABI {v}")),
+            c.landlock_abi
+                .map_or("not available".into(), |v| format!("ABI {v}")),
         );
         line(
             "cgroup v2",
@@ -200,15 +213,31 @@ fn doctor(json: bool) -> ExitCode {
         );
         println!();
     }
-    if c.namespaces.is_ok() && c.landlock_abi.is_some() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if c.namespaces.is_ok() && c.landlock_abi.is_some() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
-fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<PathBuf>, svg: Option<PathBuf>) -> ExitCode {
+fn siege_command(
+    only: Vec<String>,
+    list: bool,
+    no_controls: bool,
+    json: Option<PathBuf>,
+    svg: Option<PathBuf>,
+) -> ExitCode {
     let registry = Registry::builtin();
     if list {
         for p in registry.probes() {
             let d: Vec<_> = p.defenders().iter().map(|l| l.name()).collect();
-            println!("{:<22}{:<12}{:<24}{}", p.name(), p.category().label(), d.join(" | "), p.summary());
+            println!(
+                "{:<22}{:<12}{:<24}{}",
+                p.name(),
+                p.category().label(),
+                d.join(" | "),
+                p.summary()
+            );
         }
         return ExitCode::SUCCESS;
     }
@@ -217,21 +246,39 @@ fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<
         return ExitCode::from(EXIT_REFUSED);
     }
     let caps = capabilities::detect();
-    let columns = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()).unwrap_or(120);
-    let term = Terminal { columns: Columns::for_width(columns), color: color_out() };
-    let count = if only.is_empty() { registry.probes().count() } else { only.len() };
+    let columns = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(120);
+    let term = Terminal {
+        columns: Columns::for_width(columns),
+        color: color_out(),
+    };
+    let count = if only.is_empty() {
+        registry.probes().count()
+    } else {
+        only.len()
+    };
     print!(
         "{}",
         term.header(
             count,
             &caps.kernel,
             caps.landlock_abi,
-            if caps.cgroup.is_ok() { "cgroup v2" } else { "rlimits" }
+            if caps.cgroup.is_ok() {
+                "cgroup v2"
+            } else {
+                "rlimits"
+            }
         )
     );
     let _ = std::io::stdout().flush();
     let mut n = 0;
-    let opts = siege::Options { only, controls: !no_controls, exe: None };
+    let opts = siege::Options {
+        only,
+        controls: !no_controls,
+        exe: None,
+    };
     let result = siege::run(&registry, &opts, |row| {
         n += 1;
         println!("{}", term.row(n, row));
@@ -240,7 +287,11 @@ fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<
     match result {
         Ok(report) => {
             print!("{}", term.footer(&report.summary, report.duration_ms));
-            for r in report.rows.iter().filter(|r| matches!(r.verdict, siege::Verdict::Error | siege::Verdict::Escaped)) {
+            for r in report
+                .rows
+                .iter()
+                .filter(|r| matches!(r.verdict, siege::Verdict::Error | siege::Verdict::Escaped))
+            {
                 println!("  {}: {}", r.name, r.full.detail);
             }
             if let Some(p) = json {
@@ -253,7 +304,11 @@ fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<
                     eprintln!("bellatrix: cannot write {}: {e}", p.display());
                 }
             }
-            if report.summary.escaped == 0 && report.summary.errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+            if report.summary.escaped == 0 && report.summary.errors == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(e) => {
             eprintln!("bellatrix: {e}");
@@ -265,7 +320,13 @@ fn siege_command(only: Vec<String>, list: bool, no_controls: bool, json: Option<
 fn main() -> ExitCode {
     siege::dispatch(&Registry::builtin());
     match Cli::parse().command {
-        Cmd::Run { policy, report, json, quiet, command } => run_command(policy, report, json, quiet, command),
+        Cmd::Run {
+            policy,
+            report,
+            json,
+            quiet,
+            command,
+        } => run_command(policy, report, json, quiet, command),
         Cmd::Explain { policy } => match Policy::load(&policy) {
             Ok(p) => {
                 print!("{}", explain::explain(&p, Some(&policy)));
@@ -281,7 +342,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Cmd::Doctor { json } => doctor(json),
-        Cmd::Siege { only, list, no_controls, json, svg } => siege_command(only, list, no_controls, json, svg),
+        Cmd::Siege {
+            only,
+            list,
+            no_controls,
+            json,
+            svg,
+        } => siege_command(only, list, no_controls, json, svg),
         Cmd::Bench { runs, rounds } => match bellatrix::bench::run(runs, rounds) {
             Ok(r) => {
                 print!("{}", r.markdown());

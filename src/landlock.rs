@@ -154,8 +154,14 @@ mod tests {
 
     #[test]
     fn write_grants_never_include_execute_unless_asked() {
-        assert_eq!(access_for(Grant::Write { exec: false }, 5, true) & EXECUTE, 0);
-        assert_eq!(access_for(Grant::Write { exec: true }, 5, true) & EXECUTE, EXECUTE);
+        assert_eq!(
+            access_for(Grant::Write { exec: false }, 5, true) & EXECUTE,
+            0
+        );
+        assert_eq!(
+            access_for(Grant::Write { exec: true }, 5, true) & EXECUTE,
+            EXECUTE
+        );
         assert_eq!(access_for(Grant::Look, 5, true) & WRITE_FILE, 0);
     }
 

@@ -57,8 +57,19 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let terminal = render::Terminal { columns: render::Columns::for_width(100), color: false };
-    println!("{}", terminal.header(report.rows.len(), &report.kernel, report.landlock_abi, &report.limits));
+    let terminal = render::Terminal {
+        columns: render::Columns::for_width(100),
+        color: false,
+    };
+    println!(
+        "{}",
+        terminal.header(
+            report.rows.len(),
+            &report.kernel,
+            report.landlock_abi,
+            &report.limits
+        )
+    );
     for (i, row) in report.rows.iter().enumerate() {
         println!("{}", terminal.row(i + 1, row));
     }

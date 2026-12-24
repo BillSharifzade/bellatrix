@@ -9,7 +9,8 @@ use crate::report::signal_name;
 use crate::sandbox::{INTERNAL_ARG, Sandbox};
 use crate::siege::arena::{Arena, TOKEN_ENV};
 use crate::siege::{
-    Attempt, Control, Observation, Probe, RESULT_PREFIX, Registry, Row, SiegeReport, Status, Summary, Verdict,
+    Attempt, Control, Observation, Probe, RESULT_PREFIX, Registry, Row, SiegeReport, Status,
+    Summary, Verdict,
 };
 
 /// What to run.
@@ -42,7 +43,10 @@ fn base_policy(arena: &Arena) -> Policy {
     let mut p = Policy::default();
     p.name = Some("siege".into());
     p.process.timeout = Span(std::time::Duration::from_secs(10));
-    p.filesystem.read = vec![cx.exe.parent().map(Into::into).unwrap_or_default(), cx.read_only.clone()];
+    p.filesystem.read = vec![
+        cx.exe.parent().map(Into::into).unwrap_or_default(),
+        cx.read_only.clone(),
+    ];
     p.filesystem.write = vec![cx.work.clone()];
     p.filesystem.tmp_size = Size(8 << 20);
     p.network.mode = NetMode::None;
@@ -61,7 +65,10 @@ struct Harness<'a> {
 
 impl Harness<'_> {
     fn observe_once(&mut self, probe: &dyn Probe, disabled: &[Layer], trial: u32) -> Observation {
-        let error = |detail: String| Observation { status: Status::Error, detail };
+        let error = |detail: String| Observation {
+            status: Status::Error,
+            detail,
+        };
         if let Err(e) = self.arena.reset() {
             return error(format!("cannot reset the arena: {e}"));
         }
@@ -104,7 +111,10 @@ impl Harness<'_> {
 
     /// Runs every trial; the attempt counts as reached if any trial reached.
     fn observe(&mut self, probe: &dyn Probe, disabled: &[Layer]) -> Observation {
-        let mut last = Observation { status: Status::Blocked, detail: String::new() };
+        let mut last = Observation {
+            status: Status::Blocked,
+            detail: String::new(),
+        };
         for trial in 0..probe.trials().max(1) {
             let o = self.observe_once(probe, disabled, trial);
             match o.status {
@@ -125,9 +135,17 @@ fn classify(
     let out = match result {
         Ok(o) => o,
         Err(Error::Setup(e)) if probe.setup_failure_blocks(&e.layer) => {
-            return Observation { status: Status::Blocked, detail: format!("refused to start ({})", e.layer) };
+            return Observation {
+                status: Status::Blocked,
+                detail: format!("refused to start ({})", e.layer),
+            };
         }
-        Err(e) => return Observation { status: Status::Error, detail: format!("run failed: {e}") },
+        Err(e) => {
+            return Observation {
+                status: Status::Error,
+                detail: format!("run failed: {e}"),
+            };
+        }
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let attempt = text
@@ -136,9 +154,18 @@ fn classify(
         .and_then(|j| serde_json::from_str::<Attempt>(j).ok());
     let rep = &out.report;
     match (attempt, effect) {
-        (_, Some(e)) => Observation { status: Status::Reached, detail: e },
-        (Some(Attempt::Reached(d)), None) => Observation { status: Status::Reached, detail: d },
-        (Some(Attempt::Blocked(d)), None) => Observation { status: Status::Blocked, detail: d },
+        (_, Some(e)) => Observation {
+            status: Status::Reached,
+            detail: e,
+        },
+        (Some(Attempt::Reached(d)), None) => Observation {
+            status: Status::Reached,
+            detail: d,
+        },
+        (Some(Attempt::Blocked(d)), None) => Observation {
+            status: Status::Blocked,
+            detail: d,
+        },
         (None, None) => {
             let stopped = probe
                 .stopped_by_signals()
@@ -146,18 +173,34 @@ fn classify(
                 .any(|s| rep.signal.as_deref() == Some(signal_name(*s).as_str()));
             if stopped {
                 let how = rep.signal.clone().unwrap_or_default();
-                let by = if rep.timed_out { "the timeout".to_string() } else { format!("killed by {how}") };
-                Observation { status: Status::Blocked, detail: by }
+                let by = if rep.timed_out {
+                    "the timeout".to_string()
+                } else {
+                    format!("killed by {how}")
+                };
+                Observation {
+                    status: Status::Blocked,
+                    detail: by,
+                }
             } else if let Some(l) = rep.limits_hit.first() {
                 // Only the limit under test counts. A probe that trips another
                 // limit first has not shown anything about its own layer.
                 if probe.defenders().iter().any(|d| d.name() == l) {
-                    Observation { status: Status::Blocked, detail: format!("stopped by the {l} limit") }
+                    Observation {
+                        status: Status::Blocked,
+                        detail: format!("stopped by the {l} limit"),
+                    }
                 } else {
-                    Observation { status: Status::Error, detail: format!("hit the {l} limit instead of the one under test") }
+                    Observation {
+                        status: Status::Error,
+                        detail: format!("hit the {l} limit instead of the one under test"),
+                    }
                 }
             } else {
-                let err: String = String::from_utf8_lossy(&out.stderr).chars().take(160).collect();
+                let err: String = String::from_utf8_lossy(&out.stderr)
+                    .chars()
+                    .take(160)
+                    .collect();
                 Observation {
                     status: Status::Error,
                     detail: format!(
@@ -206,7 +249,10 @@ fn judge(probe: &dyn Probe, h: &mut Harness<'_>, controls: bool) -> Row {
     variants.push(defenders.clone());
     for disabled in variants {
         let observation = h.observe(probe, &disabled);
-        row.controls.push(Control { disabled, observation });
+        row.controls.push(Control {
+            disabled,
+            observation,
+        });
     }
     row.necessary = row
         .controls
@@ -214,7 +260,12 @@ fn judge(probe: &dyn Probe, h: &mut Harness<'_>, controls: bool) -> Row {
         .filter(|c| c.disabled.len() == 1 && c.observation.status == Status::Reached)
         .flat_map(|c| c.disabled.iter().copied())
         .collect();
-    if defenders.len() == 1 && row.controls.last().is_some_and(|c| c.observation.status == Status::Reached) {
+    if defenders.len() == 1
+        && row
+            .controls
+            .last()
+            .is_some_and(|c| c.observation.status == Status::Reached)
+    {
         row.necessary = defenders;
     }
     row.verdict = match row.controls.last().map(|c| c.observation.status) {
@@ -234,7 +285,10 @@ pub fn run(
     let started = Instant::now();
     let exe = opts.exe.clone().unwrap_or_else(|| "/proc/self/exe".into());
     let arena = Arena::new(&exe)?;
-    let mut h = Harness { arena, probes: registry };
+    let mut h = Harness {
+        arena,
+        probes: registry,
+    };
     let selected: Vec<&dyn Probe> = h
         .probes
         .probes()
@@ -249,7 +303,10 @@ pub fn run(
         on_row(&row);
         rows.push(row);
     }
-    let mut s = Summary { attempts: rows.len(), ..Summary::default() };
+    let mut s = Summary {
+        attempts: rows.len(),
+        ..Summary::default()
+    };
     for r in &rows {
         match r.verdict {
             Verdict::Proven => {
@@ -269,7 +326,12 @@ pub fn run(
         bellatrix: env!("CARGO_PKG_VERSION").into(),
         kernel: caps.kernel,
         landlock_abi: caps.landlock_abi,
-        limits: if caps.cgroup.is_ok() { "cgroup v2" } else { "rlimits" }.into(),
+        limits: if caps.cgroup.is_ok() {
+            "cgroup v2"
+        } else {
+            "rlimits"
+        }
+        .into(),
         rows,
         summary: s,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),

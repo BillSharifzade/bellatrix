@@ -111,12 +111,19 @@ fn first_line(path: &str, key: &str) -> String {
     fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .find_map(|l| l.strip_prefix(key).map(|r| r.trim_start_matches([':', ' ', '\t']).to_string()))
+        .find_map(|l| {
+            l.strip_prefix(key)
+                .map(|r| r.trim_start_matches([':', ' ', '\t']).to_string())
+        })
         .unwrap_or_default()
 }
 
 fn work_time(out: &[u8]) -> Option<f64> {
-    String::from_utf8_lossy(out).trim().parse::<f64>().ok().map(|ns| ns / 1e6)
+    String::from_utf8_lossy(out)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|ns| ns / 1e6)
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -131,7 +138,10 @@ pub fn run(startup_runs: usize, rounds: usize) -> Result<BenchReport, crate::Err
         .find(|p| std::path::Path::new(p).exists())
         .ok_or_else(|| crate::Error::Unsupported("no `true` binary found".into()))?;
     let exe = std::env::current_exe()?;
-    let exe_dir = exe.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let exe_dir = exe
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
 
     let mut policy = Policy::default();
     policy.filesystem.read.push(exe_dir);
@@ -142,11 +152,19 @@ pub fn run(startup_runs: usize, rounds: usize) -> Result<BenchReport, crate::Err
         let t = Instant::now();
         let status = Command::new(truth).stdin(Stdio::null()).status()?;
         let ms = t.elapsed().as_secs_f64() * 1000.0;
-        if status.success() { Ok(ms) } else { Err(crate::Error::Helper("true failed".into())) }
+        if status.success() {
+            Ok(ms)
+        } else {
+            Err(crate::Error::Helper("true failed".into()))
+        }
     };
     let sandbox_once = || -> Result<(f64, bool), crate::Error> {
         let t = Instant::now();
-        let out = Sandbox::new(policy.clone()).command([truth]).stdout(Output::Null).stderr(Output::Null).run()?;
+        let out = Sandbox::new(policy.clone())
+            .command([truth])
+            .stdout(Output::Null)
+            .stderr(Output::Null)
+            .run()?;
         Ok((t.elapsed().as_secs_f64() * 1000.0, out.report.cgroup.used))
     };
     for _ in 0..10 {
@@ -167,7 +185,10 @@ pub fn run(startup_runs: usize, rounds: usize) -> Result<BenchReport, crate::Err
     let mut results = [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
     for (i, mode) in ["bench-syscalls", "bench-cpu"].into_iter().enumerate() {
         for _ in 0..rounds {
-            let out = Command::new(&exe).args([INTERNAL_ARG, mode]).stdin(Stdio::null()).output()?;
+            let out = Command::new(&exe)
+                .args([INTERNAL_ARG, mode])
+                .stdin(Stdio::null())
+                .output()?;
             results[i].0.extend(work_time(&out.stdout));
             let out = Sandbox::new(policy.clone())
                 .command([exe_s.as_str(), INTERNAL_ARG, mode])
@@ -182,7 +203,10 @@ pub fn run(startup_runs: usize, rounds: usize) -> Result<BenchReport, crate::Err
     let [(sp, sb), (cp, cb)] = results;
     Ok(BenchReport {
         cpu: first_line("/proc/cpuinfo", "model name"),
-        kernel: fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string(),
+        kernel: fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
         load: fs::read_to_string("/proc/loadavg")
             .unwrap_or_default()
             .split_whitespace()

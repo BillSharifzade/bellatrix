@@ -158,7 +158,9 @@ impl Registry {
 
     /// The built-in attempts.
     pub fn builtin() -> Registry {
-        Registry { probes: probes::all() }
+        Registry {
+            probes: probes::all(),
+        }
     }
 
     /// Adds a probe.

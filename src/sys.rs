@@ -94,7 +94,9 @@ pub fn inherit_fds(cmd: &mut Command, map: Vec<(RawFd, RawFd)>) {
 /// number. Fails if the number is not open.
 pub fn take_inherited_fd(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: `fcntl(F_GETFD)` only inspects a descriptor number.
-    cvt(libc::c_long::from(unsafe { libc::fcntl(fd, libc::F_GETFD) }))?;
+    cvt(libc::c_long::from(unsafe {
+        libc::fcntl(fd, libc::F_GETFD)
+    }))?;
     // SAFETY: the descriptor is open (checked above). The parent placed it at
     // this number for this process alone, and the helper calls this once per
     // number, so no other owner will close it.
@@ -556,8 +558,15 @@ pub fn sysv_msgq_remove(id: i32) -> io::Result<()> {
 /// Calls `ptrace(PTRACE_TRACEME)`.
 pub fn probe_ptrace_traceme() -> io::Result<()> {
     // SAFETY: `PTRACE_TRACEME` ignores its pointer arguments, so nulls are fine.
-    cvt(unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, std::ptr::null_mut::<libc::c_void>(), std::ptr::null_mut::<libc::c_void>()) })
-        .map(drop)
+    cvt(unsafe {
+        libc::ptrace(
+            libc::PTRACE_TRACEME,
+            0,
+            std::ptr::null_mut::<libc::c_void>(),
+            std::ptr::null_mut::<libc::c_void>(),
+        )
+    })
+    .map(drop)
 }
 
 /// Reads from descriptor `fd` at offset 0 without moving the file offset.
@@ -592,7 +601,11 @@ mod tests {
 
     #[test]
     fn last_cap_matches_procfs() {
-        let from_proc: u64 = fs::read_to_string("/proc/sys/kernel/cap_last_cap").unwrap().trim().parse().unwrap();
+        let from_proc: u64 = fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         assert_eq!(last_cap(), from_proc);
     }
 
@@ -645,7 +658,10 @@ mod tests {
         assert!(dup.as_raw_fd() >= 40);
         let flags = nix::fcntl::fcntl(&dup, nix::fcntl::FcntlArg::F_GETFD).unwrap();
         assert!(flags & libc::FD_CLOEXEC != 0);
-        let (a, b) = (f.metadata().unwrap(), fs::File::from(dup).metadata().unwrap());
+        let (a, b) = (
+            f.metadata().unwrap(),
+            fs::File::from(dup).metadata().unwrap(),
+        );
         assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
     }
 
@@ -659,7 +675,10 @@ mod tests {
         let key = i32::try_from(std::process::id()).unwrap() | 0x4000_0000;
         let id = sysv_msgq_create(key).unwrap();
         assert_eq!(sysv_msgq_lookup(key).unwrap(), id);
-        assert!(sysv_msgq_create(key).is_err(), "IPC_EXCL refuses a second queue");
+        assert!(
+            sysv_msgq_create(key).is_err(),
+            "IPC_EXCL refuses a second queue"
+        );
         sysv_msgq_remove(id).unwrap();
         assert!(sysv_msgq_lookup(key).is_err());
     }

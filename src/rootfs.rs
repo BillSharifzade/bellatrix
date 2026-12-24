@@ -131,25 +131,51 @@ pub fn landlock_rules(layout: &Layout, policy: &Policy) -> Vec<Rule> {
         .iter()
         .map(|b| Rule {
             path: b.path.clone(),
-            grant: if b.writable { Grant::Write { exec } } else { Grant::Read },
+            grant: if b.writable {
+                Grant::Write { exec }
+            } else {
+                Grant::Read
+            },
         })
         .collect();
-    rules.push(Rule { path: "/tmp".into(), grant: Grant::Write { exec } });
-    rules.push(Rule { path: "/dev/shm".into(), grant: Grant::Write { exec: false } });
-    rules.push(Rule { path: "/dev".into(), grant: Grant::Look });
+    rules.push(Rule {
+        path: "/tmp".into(),
+        grant: Grant::Write { exec },
+    });
+    rules.push(Rule {
+        path: "/dev/shm".into(),
+        grant: Grant::Write { exec: false },
+    });
+    rules.push(Rule {
+        path: "/dev".into(),
+        grant: Grant::Look,
+    });
     for dev in DEVICES {
-        rules.push(Rule { path: Path::new("/dev").join(dev), grant: Grant::Device });
+        rules.push(Rule {
+            path: Path::new("/dev").join(dev),
+            grant: Grant::Device,
+        });
     }
-    rules.push(Rule { path: "/etc/passwd".into(), grant: Grant::Look });
-    rules.push(Rule { path: "/etc/group".into(), grant: Grant::Look });
+    rules.push(Rule {
+        path: "/etc/passwd".into(),
+        grant: Grant::Look,
+    });
+    rules.push(Rule {
+        path: "/etc/group".into(),
+        grant: Grant::Look,
+    });
     if policy.filesystem.proc == ProcMode::Minimal {
-        rules.push(Rule { path: "/proc".into(), grant: Grant::Look });
+        rules.push(Rule {
+            path: "/proc".into(),
+            grant: Grant::Look,
+        });
     }
     rules
 }
 
 const DEVICES: [&str; 5] = ["null", "zero", "full", "random", "urandom"];
-const PASSWD: &str = "sandbox:x:1000:1000:sandbox:/tmp:/bin/sh\nnobody:x:65534:65534:nobody:/:/usr/bin/nologin\n";
+const PASSWD: &str =
+    "sandbox:x:1000:1000:sandbox:/tmp:/bin/sh\nnobody:x:65534:65534:nobody:/:/usr/bin/nologin\n";
 const GROUP: &str = "sandbox:x:1000:\nnogroup:x:65534:\n";
 
 /// What [`build`] needs to know.
@@ -194,7 +220,10 @@ pub fn open_source(bind: &Bind, check: bool) -> Result<OwnedFd, SetupError> {
     if meta.dev() != bind.dev || meta.ino() != bind.ino {
         return Err(SetupError::new(
             layer,
-            format!("{} changed after the policy was resolved", bind.path.display()),
+            format!(
+                "{} changed after the policy was resolved",
+                bind.path.display()
+            ),
         ));
     }
     Ok(fd)
@@ -224,8 +253,14 @@ fn tmpfs(target: &Path, flags: MsFlags, opts: &str, layer: Layer) -> Result<(), 
 /// with `CAP_SYS_ADMIN` over it.
 pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
     let off = |l: Layer| input.disabled.contains(&l);
-    mount(None::<&str>, "/", None::<&str>, MsFlags::MS_REC | MsFlags::MS_PRIVATE, None::<&str>)
-        .map_err(nix_err(Layer::MountNs))?;
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )
+    .map_err(nix_err(Layer::MountNs))?;
     if off(Layer::MountNs) {
         return Ok(());
     }
@@ -234,7 +269,12 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
     let policy = input.policy;
     let exec_writable = policy.filesystem.exec_writable;
 
-    tmpfs(root, MsFlags::MS_NOSUID | MsFlags::MS_NODEV, "size=4m,nr_inodes=4096,mode=755", Layer::MountNs)?;
+    tmpfs(
+        root,
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        "size=4m,nr_inodes=4096,mode=755",
+        Layer::MountNs,
+    )?;
 
     for (path, text) in [("etc/passwd", PASSWD), ("etc/group", GROUP)] {
         let p = root.join(path);
@@ -276,15 +316,31 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
     } else {
         format!("size={},mode=1777", policy.filesystem.tmp_size.0)
     };
-    tmpfs(&rooted(Path::new("/tmp")), tmp_flags, &tmp_opts, Layer::MountNs)?;
+    tmpfs(
+        &rooted(Path::new("/tmp")),
+        tmp_flags,
+        &tmp_opts,
+        Layer::MountNs,
+    )?;
 
     let dev = rooted(Path::new("/dev"));
-    tmpfs(&dev, MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC, "size=64k,mode=755", Layer::MountNs)?;
+    tmpfs(
+        &dev,
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        "size=64k,mode=755",
+        Layer::MountNs,
+    )?;
     for name in DEVICES {
         let target = dev.join(name);
         fs::write(&target, b"").map_err(io_err(Layer::MountNs))?;
-        let src = sys::open_path_no_symlinks(&Path::new("/dev").join(name)).map_err(io_err(Layer::MountNs))?;
-        attach(src, &target, sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NOEXEC, Layer::MountNs)?;
+        let src = sys::open_path_no_symlinks(&Path::new("/dev").join(name))
+            .map_err(io_err(Layer::MountNs))?;
+        attach(
+            src,
+            &target,
+            sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NOEXEC,
+            Layer::MountNs,
+        )?;
     }
     tmpfs(
         &dev.join("shm"),
@@ -305,7 +361,11 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
         let proc = rooted(Path::new("/proc"));
         fs::create_dir_all(&proc).map_err(io_err(Layer::ProcSubset))?;
         if input.pid_ns {
-            let opts = if off(Layer::ProcSubset) { None } else { Some("subset=pid") };
+            let opts = if off(Layer::ProcSubset) {
+                None
+            } else {
+                Some("subset=pid")
+            };
             mount(
                 Some("proc"),
                 &proc,
@@ -317,8 +377,14 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
         } else {
             // Without a PID namespace a new procfs mount is not permitted;
             // expose the host's. Only the PID-namespace control takes this path.
-            let src = sys::open_path_no_symlinks(Path::new("/proc")).map_err(io_err(Layer::ProcSubset))?;
-            attach(src, &proc, sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NOEXEC, Layer::ProcSubset)?;
+            let src = sys::open_path_no_symlinks(Path::new("/proc"))
+                .map_err(io_err(Layer::ProcSubset))?;
+            attach(
+                src,
+                &proc,
+                sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NOEXEC,
+                Layer::ProcSubset,
+            )?;
         }
     }
 
@@ -331,7 +397,11 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
             None::<&str>,
             "/",
             None::<&str>,
-            MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            MsFlags::MS_REMOUNT
+                | MsFlags::MS_BIND
+                | MsFlags::MS_RDONLY
+                | MsFlags::MS_NOSUID
+                | MsFlags::MS_NODEV,
             None::<&str>,
         )
         .map_err(nix_err(Layer::RoMounts))?;
@@ -346,7 +416,8 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bellatrix-rootfs-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("bellatrix-rootfs-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -383,7 +454,10 @@ mod tests {
         fs::create_dir_all(d.join("real")).unwrap();
         symlink(d.join("real"), d.join("link")).unwrap();
         let layout = plan(&policy_with(&[&d.join("link")], &[])).unwrap();
-        assert_eq!(layout.binds[0].path, fs::canonicalize(d.join("real")).unwrap());
+        assert_eq!(
+            layout.binds[0].path,
+            fs::canonicalize(d.join("real")).unwrap()
+        );
         assert_eq!(layout.aliases[0].link, d.join("link"));
     }
 
@@ -425,7 +499,11 @@ mod tests {
         let p = policy_with(&[], &[&d.join("w")]);
         let layout = plan(&p).unwrap();
         let rules = landlock_rules(&layout, &p);
-        assert!(rules.iter().any(|r| r.grant == Grant::Write { exec: false }));
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.grant == Grant::Write { exec: false })
+        );
         assert!(!rules.iter().any(|r| r.grant == Grant::Write { exec: true }));
     }
 }

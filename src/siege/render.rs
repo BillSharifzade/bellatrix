@@ -36,7 +36,12 @@ impl Columns {
             let summary = free * 8 / 15;
             (summary, free - summary)
         };
-        Columns { name: 19, summary, stopped: 26, control }
+        Columns {
+            name: 19,
+            summary,
+            stopped: 26,
+            control,
+        }
     }
 }
 
@@ -52,7 +57,11 @@ fn fit(s: &str, w: usize) -> String {
 }
 
 fn names(layers: &[Layer], sep: &str) -> String {
-    layers.iter().map(|l| l.name()).collect::<Vec<_>>().join(sep)
+    layers
+        .iter()
+        .map(|l| l.name())
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 /// The "stopped by" text for a row.
@@ -94,24 +103,48 @@ pub struct Terminal {
 
 impl Terminal {
     fn paint(&self, code: &str, text: &str) -> String {
-        if self.color { format!("{code}{text}{RESET}") } else { text.to_string() }
+        if self.color {
+            format!("{code}{text}{RESET}")
+        } else {
+            text.to_string()
+        }
     }
 
     fn rule(&self) -> String {
         let c = self.columns;
-        let width = 2 + 2 + c.name + 2 + c.summary + 2 + c.stopped + if c.control > 0 { 2 + c.control } else { 0 } + 2 + 8;
+        let width = 2
+            + 2
+            + c.name
+            + 2
+            + c.summary
+            + 2
+            + c.stopped
+            + if c.control > 0 { 2 + c.control } else { 0 }
+            + 2
+            + 8;
         self.paint(DIM, &"─".repeat(width))
     }
 
     /// The title block and column headers.
-    pub fn header(&self, count: usize, kernel: &str, landlock: Option<u32>, limits: &str) -> String {
+    pub fn header(
+        &self,
+        count: usize,
+        kernel: &str,
+        landlock: Option<u32>,
+        limits: &str,
+    ) -> String {
         let c = self.columns;
         let mut s = String::new();
         let host = format!(
             "kernel {kernel} · landlock {} · limits via {limits}",
             landlock.map_or("none".to_string(), |v| format!("abi {v}"))
         );
-        let _ = writeln!(s, "\n  {}  {}", self.paint(BOLD, "bellatrix siege"), self.paint(DIM, &host));
+        let _ = writeln!(
+            s,
+            "\n  {}  {}",
+            self.paint(BOLD, "bellatrix siege"),
+            self.paint(DIM, &host)
+        );
         let _ = writeln!(
             s,
             "  {}\n",
@@ -120,7 +153,13 @@ impl Terminal {
                 &format!("{count} escape attempts against decoys. Each runs in the full sandbox, then again with the layer that should stop it removed.")
             )
         );
-        let mut h = format!("  {:>2}  {}  {}  {}", "#", fit("attempt", c.name), fit("tries to", c.summary), fit("stopped by", c.stopped));
+        let mut h = format!(
+            "  {:>2}  {}  {}  {}",
+            "#",
+            fit("attempt", c.name),
+            fit("tries to", c.summary),
+            fit("stopped by", c.stopped)
+        );
         if c.control > 0 {
             let _ = write!(h, "  {}", fit("with that layer removed", c.control));
         }
@@ -146,7 +185,11 @@ impl Terminal {
             fit(&stopped_by(row), c.stopped),
         );
         if c.control > 0 {
-            let _ = write!(s, "  {}", self.paint(DIM, &fit(&control_text(row), c.control)));
+            let _ = write!(
+                s,
+                "  {}",
+                self.paint(DIM, &fit(&control_text(row), c.control))
+            );
         }
         let _ = write!(s, "  {}", self.paint(style, word));
         s
@@ -156,7 +199,10 @@ impl Terminal {
     pub fn footer(&self, sum: &Summary, ms: u64) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "{}", self.rule());
-        let escaped = self.paint(if sum.escaped > 0 { INVERT } else { BOLD }, &sum.escaped.to_string());
+        let escaped = self.paint(
+            if sum.escaped > 0 { INVERT } else { BOLD },
+            &sum.escaped.to_string(),
+        );
         let _ = writeln!(
             s,
             "  {} attempts   {} contained   {} proven   {} unproven   {escaped} escaped   {} errors   {}",
@@ -185,7 +231,9 @@ pub fn json(report: &SiegeReport) -> String {
 }
 
 fn xml(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// The report as an SVG image in the house style.
@@ -195,12 +243,12 @@ pub fn svg(report: &SiegeReport) -> String {
     let col = |chars: f64| chars * CW;
     let x0 = 32.0;
     let xs = [
-        x0,                // #
-        x0 + col(4.0),     // attempt
-        x0 + col(24.0),    // tries to
-        x0 + col(64.0),    // stopped by
-        x0 + col(88.0),    // with that layer removed
-        x0 + col(122.0),   // verdict
+        x0,              // #
+        x0 + col(4.0),   // attempt
+        x0 + col(24.0),  // tries to
+        x0 + col(64.0),  // stopped by
+        x0 + col(88.0),  // with that layer removed
+        x0 + col(122.0), // verdict
     ];
     let width = xs[5] + col(10.0) + x0;
     let top = 112.0;
@@ -219,13 +267,29 @@ text{{font-family:"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;f
 <text x="{x0}" y="88" class="dim">{n} escape attempts against decoys. Each runs in the full sandbox, then again with the layer that should stop it removed.</text>
 "##,
         kernel = xml(&report.kernel),
-        ll = report.landlock_abi.map_or("none".to_string(), |v| format!("abi {v}")),
+        ll = report
+            .landlock_abi
+            .map_or("none".to_string(), |v| format!("abi {v}")),
         limits = xml(&report.limits),
         n = report.rows.len(),
     );
     let head_y = top - 6.0;
-    for (i, h) in ["#", "attempt", "tries to", "stopped by", "with that layer removed", "verdict"].iter().enumerate() {
-        let _ = writeln!(o, r#"<text x="{:.1}" y="{head_y}" class="dim">{h}</text>"#, xs[i]);
+    for (i, h) in [
+        "#",
+        "attempt",
+        "tries to",
+        "stopped by",
+        "with that layer removed",
+        "verdict",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = writeln!(
+            o,
+            r#"<text x="{:.1}" y="{head_y}" class="dim">{h}</text>"#,
+            xs[i]
+        );
     }
     let _ = writeln!(
         o,
@@ -243,7 +307,10 @@ text{{font-family:"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;f
             Verdict::Error => ("b", "error"),
         };
         let cell = |x: f64, class: &str, text: &str, w: usize| {
-            format!(r#"<text x="{x:.1}" y="{y:.1}" class="{class}">{}</text>"#, xml(fit(text, w).trim_end()))
+            format!(
+                r#"<text x="{x:.1}" y="{y:.1}" class="{class}">{}</text>"#,
+                xml(fit(text, w).trim_end())
+            )
         };
         let _ = writeln!(o, "{}", cell(xs[0], "dim", &format!("{:>2}", i + 1), 2));
         let _ = writeln!(o, "{}", cell(xs[1], "", &r.name, 19));
@@ -284,7 +351,10 @@ mod tests {
     use crate::siege::{Category, Control, Observation};
 
     fn row(verdict: Verdict, necessary: Vec<Layer>) -> Row {
-        let obs = |status, d: &str| Observation { status, detail: d.into() };
+        let obs = |status, d: &str| Observation {
+            status,
+            detail: d.into(),
+        };
         Row {
             name: "fs-read-secret".into(),
             summary: "read a decoy file by its host path".into(),
@@ -302,8 +372,14 @@ mod tests {
 
     #[test]
     fn stopped_by_shows_redundancy_and_necessity() {
-        assert_eq!(stopped_by(&row(Verdict::Proven, vec![])), "mount_ns | landlock");
-        assert_eq!(stopped_by(&row(Verdict::Proven, vec![Layer::MountNs])), "mount_ns");
+        assert_eq!(
+            stopped_by(&row(Verdict::Proven, vec![])),
+            "mount_ns | landlock"
+        );
+        assert_eq!(
+            stopped_by(&row(Verdict::Proven, vec![Layer::MountNs])),
+            "mount_ns"
+        );
         assert_eq!(
             stopped_by(&row(Verdict::Proven, vec![Layer::MountNs, Layer::Landlock])),
             "mount_ns + landlock"
@@ -312,7 +388,10 @@ mod tests {
 
     #[test]
     fn rows_fit_their_columns_without_colour() {
-        let t = Terminal { columns: Columns::for_width(120), color: false };
+        let t = Terminal {
+            columns: Columns::for_width(120),
+            color: false,
+        };
         let line = t.row(1, &row(Verdict::Proven, vec![]));
         assert!(!line.contains('\x1b'));
         assert!(line.chars().count() <= 120, "{}", line.chars().count());
@@ -333,7 +412,12 @@ mod tests {
             landlock_abi: Some(7),
             limits: "cgroup v2".into(),
             rows: vec![row(Verdict::Proven, vec![])],
-            summary: Summary { attempts: 1, contained: 1, proven: 1, ..Summary::default() },
+            summary: Summary {
+                attempts: 1,
+                contained: 1,
+                proven: 1,
+                ..Summary::default()
+            },
             duration_ms: 1000,
         };
         let s = svg(&report);

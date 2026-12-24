@@ -101,11 +101,14 @@ impl Report {
 
 /// Name of a signal number, such as `SIGKILL`.
 pub fn signal_name(n: i32) -> String {
-    nix::sys::signal::Signal::try_from(n).map_or_else(|_| format!("SIG{n}"), |s| s.as_str().to_string())
+    nix::sys::signal::Signal::try_from(n)
+        .map_or_else(|_| format!("SIG{n}"), |s| s.as_str().to_string())
 }
 
 fn signal_number(name: &str) -> Option<i32> {
-    name.parse::<nix::sys::signal::Signal>().ok().map(|s| s as i32)
+    name.parse::<nix::sys::signal::Signal>()
+        .ok()
+        .map(|s| s as i32)
 }
 
 #[cfg(test)]

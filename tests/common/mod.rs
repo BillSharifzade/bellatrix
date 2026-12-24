@@ -39,7 +39,10 @@ pub fn cgroup_available(test: &str) -> bool {
     match bellatrix::cgroup::find_parent() {
         Ok(_) => true,
         Err(reason) => {
-            let _ = writeln!(std::io::stderr(), "\nSKIPPED {test}: no delegated cgroup ({reason}).");
+            let _ = writeln!(
+                std::io::stderr(),
+                "\nSKIPPED {test}: no delegated cgroup ({reason})."
+            );
             false
         }
     }
@@ -47,7 +50,10 @@ pub fn cgroup_available(test: &str) -> bool {
 
 /// A command that exists on this machine, or None.
 pub fn tool(name: &str) -> Option<String> {
-    ["/usr/bin", "/bin"].iter().map(|d| format!("{d}/{name}")).find(|p| Path::new(p).exists())
+    ["/usr/bin", "/bin"]
+        .iter()
+        .map(|d| format!("{d}/{name}"))
+        .find(|p| Path::new(p).exists())
 }
 
 pub fn temp(name: &str) -> PathBuf {

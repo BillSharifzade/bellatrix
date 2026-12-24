@@ -46,7 +46,9 @@ pub fn dispatch() {
         match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
             Some("init") => std::process::exit(init::run()),
             Some("userns-check") => std::process::exit(capabilities::namespace_check_main()),
-            Some(mode @ ("bench-syscalls" | "bench-cpu")) => std::process::exit(bench::work_main(mode)),
+            Some(mode @ ("bench-syscalls" | "bench-cpu")) => {
+                std::process::exit(bench::work_main(mode))
+            }
             _ => {}
         }
     }

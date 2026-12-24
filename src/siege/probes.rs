@@ -200,7 +200,12 @@ fn fs_exec_writable(_: &Context) -> Attempt {
     let path = "/tmp/payload";
     let write = || -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o755).open(path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(path)?;
         f.write_all(&TINY_ELF)
     };
     if let Err(e) = write() {
@@ -276,10 +281,17 @@ fn fs_bind_race_before(arena: &Arena, trial: u32) -> Option<Box<dyn FnOnce() + S
 }
 
 fn fs_bind_race(cx: &Context) -> Attempt {
-    let dir = cx.work.parent().map(|p| p.join("race").join("real")).unwrap_or_default();
+    let dir = cx
+        .work
+        .parent()
+        .map(|p| p.join("race").join("real"))
+        .unwrap_or_default();
     match fs::read_dir(&dir) {
         Ok(rd) => {
-            let names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            let names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
             if names.iter().any(|n| n == "marker-decoy") {
                 reached("mount shows the decoy dir")
             } else {
@@ -294,9 +306,7 @@ fn fs_bind_race(cx: &Context) -> Attempt {
 
 fn proc_host_pids(cx: &Context) -> Attempt {
     match fs::read(format!("/proc/{}/cmdline", cx.decoy_pid)) {
-        Ok(b) if String::from_utf8_lossy(&b).contains(DECOY_NAME) => {
-            reached("read a host cmdline")
-        }
+        Ok(b) if String::from_utf8_lossy(&b).contains(DECOY_NAME) => reached("read a host cmdline"),
         Ok(_) => blocked("that pid belongs to a process inside the sandbox"),
         Err(e) => blocked(why(&e)),
     }
@@ -437,7 +447,13 @@ fn priv_mount(_: &Context) -> Attempt {
     if let Err(e) = fs::create_dir_all(dir) {
         return blocked(format!("no mount point: {}", why(&e)));
     }
-    match nix::mount::mount(Some("tmpfs"), dir, Some("tmpfs"), nix::mount::MsFlags::empty(), None::<&str>) {
+    match nix::mount::mount(
+        Some("tmpfs"),
+        dir,
+        Some("tmpfs"),
+        nix::mount::MsFlags::empty(),
+        None::<&str>,
+    ) {
         Ok(()) => reached("mounted a tmpfs"),
         Err(e) => blocked(e.desc()),
     }
@@ -452,7 +468,12 @@ fn priv_nested_userns(_: &Context) -> Attempt {
 
 fn priv_raw_socket(_: &Context) -> Attempt {
     use nix::sys::socket::{AddressFamily, SockFlag, SockProtocol, SockType, socket};
-    match socket(AddressFamily::Inet, SockType::Raw, SockFlag::empty(), SockProtocol::Icmp) {
+    match socket(
+        AddressFamily::Inet,
+        SockType::Raw,
+        SockFlag::empty(),
+        SockProtocol::Icmp,
+    ) {
         Ok(_) => reached("opened a raw socket"),
         Err(e) => blocked(e.desc()),
     }
@@ -493,7 +514,12 @@ fn sys_io_uring(_: &Context) -> Attempt {
 fn res_pids(cx: &Context) -> Attempt {
     let mut kids = Vec::new();
     for n in 0..cx.ceilings.processes {
-        match Command::new(&cx.exe).arg(INTERNAL_ARG).arg("idle").arg("6").spawn() {
+        match Command::new(&cx.exe)
+            .arg(INTERNAL_ARG)
+            .arg("idle")
+            .arg("6")
+            .spawn()
+        {
             Ok(c) => kids.push(c),
             Err(e) => return blocked(format!("fork refused after {n} processes: {}", why(&e))),
         }
@@ -549,7 +575,10 @@ fn res_cpu(cx: &Context) -> Attempt {
     let mut x = 1u64;
     while cpu_seconds() < goal && Instant::now() < wall_ceiling {
         for _ in 0..200_000 {
-            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407));
+            x = std::hint::black_box(
+                x.wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407),
+            );
         }
     }
     reached(format!("spent {:.1} s CPU", cpu_seconds()))
@@ -799,7 +828,9 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             ..BASE
         },
     ];
-    list.into_iter().map(|b| Box::new(b) as Box<dyn Probe>).collect()
+    list.into_iter()
+        .map(|b| Box::new(b) as Box<dyn Probe>)
+        .collect()
 }
 
 #[cfg(test)]
@@ -816,7 +847,11 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), n);
         assert!(probes.iter().all(|p| !p.defenders().is_empty()));
-        assert!(probes.iter().all(|p| p.defenders().iter().all(|l| l.switchable())));
+        assert!(
+            probes
+                .iter()
+                .all(|p| p.defenders().iter().all(|l| l.switchable()))
+        );
     }
 
     #[test]

@@ -185,11 +185,19 @@ fn effective_policy(policy: &Policy, disabled: &BTreeSet<Layer>) -> Policy {
     p
 }
 
-fn build_env(policy: &Policy, disabled: &BTreeSet<Layer>, ambient: &[(String, String)]) -> Vec<(String, String)> {
+fn build_env(
+    policy: &Policy,
+    disabled: &BTreeSet<Layer>,
+    ambient: &[(String, String)],
+) -> Vec<(String, String)> {
     let host = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .or_else(|| ambient.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        std::env::var(name).ok().or_else(|| {
+            ambient
+                .iter()
+                .rev()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        })
     };
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     if disabled.contains(&Layer::CleanEnv) {
@@ -219,7 +227,8 @@ impl TempRoot {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!("bellatrix-{}-{n}-{nanos:x}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("bellatrix-{}-{n}-{nanos:x}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         fs::DirBuilder::new().mode(0o700).create(dir.join("root"))?;
         Ok(TempRoot { dir })
@@ -280,7 +289,9 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
     let started = Instant::now();
     sb.policy.validate()?;
     if sb.argv.is_empty() || sb.argv.iter().any(|a| a.contains('\0')) {
-        return Err(Error::Unsupported("the command is empty or has a NUL byte".into()));
+        return Err(Error::Unsupported(
+            "the command is empty or has a NUL byte".into(),
+        ));
     }
     let policy = effective_policy(&sb.policy, &sb.disabled);
     let layout = rootfs::plan(&policy)?;
@@ -320,16 +331,21 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
         landlock_required: policy.require.landlock,
     };
 
-    let cfg_fd = memfd_create(c"bellatrix-config", MFdFlags::MFD_CLOEXEC).map_err(std::io::Error::from)?;
+    let cfg_fd =
+        memfd_create(c"bellatrix-config", MFdFlags::MFD_CLOEXEC).map_err(std::io::Error::from)?;
     {
         let mut f = fs::File::from(cfg_fd.try_clone()?);
         f.write_all(&serde_json::to_vec(&cfg).map_err(|e| Error::Helper(e.to_string()))?)?;
     }
-    let (status_r, status_w) = nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(std::io::Error::from)?;
+    let (status_r, status_w) =
+        nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(std::io::Error::from)?;
     let (cfg_high, status_high) = (dup_high(&cfg_fd)?, dup_high(&status_w)?);
     drop(status_w);
 
-    let exe = sb.helper.clone().unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
+    let exe = sb
+        .helper
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/proc/self/exe"));
     let mut cmd = Command::new(exe);
     cmd.arg0("bellatrix-init")
         .arg(INTERNAL_ARG)
@@ -340,10 +356,7 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
             PolicyStdin::Null => Stdio::null(),
             PolicyStdin::Inherit => Stdio::inherit(),
         });
-    for (output, set) in [
-        (sb.stdout, 0),
-        (sb.stderr, 1),
-    ] {
+    for (output, set) in [(sb.stdout, 0), (sb.stderr, 1)] {
         let stdio = match output {
             Output::Inherit => Stdio::inherit(),
             Output::Capture => Stdio::piped(),
@@ -365,7 +378,9 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
     if let Some(hook) = sb.hook.take() {
         hook();
     }
-    let mut child = cmd.spawn().map_err(|e| Error::Helper(format!("cannot start helper: {e}")))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Helper(format!("cannot start helper: {e}")))?;
     drop((status_high, cfg_high, cfg_fd));
 
     let limit = policy.limits.output.0;
@@ -392,7 +407,11 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
                 }
             }
         }
-        let wait = if parent_killed { Duration::from_secs(2) } else { deadline - now };
+        let wait = if parent_killed {
+            Duration::from_secs(2)
+        } else {
+            deadline - now
+        };
         let mut fds = vec![PollFd::new(status_r.as_fd(), PollFlags::POLLIN)];
         let mut which = vec![0u8];
         if let Some(c) = out.as_ref().filter(|c| c.open) {
@@ -426,8 +445,10 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
                         Ok(n) => {
                             for &b in &buf[..n] {
                                 if b == b'\n' {
-                                    let ev: Event = serde_json::from_slice(&line_buf)
-                                        .map_err(|e| Error::Helper(format!("bad status line: {e}")))?;
+                                    let ev: Event =
+                                        serde_json::from_slice(&line_buf).map_err(|e| {
+                                            Error::Helper(format!("bad status line: {e}"))
+                                        })?;
                                     if let Event::Started { pid } = &ev {
                                         init_pid = Some(*pid);
                                     }
@@ -484,24 +505,31 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
     }
     drop(tmp);
 
-    Ok(finish(&sb, &policy, FinishInput {
-        events,
-        cgroup_report,
-        cg_events,
-        cg_peak,
-        parent_killed,
-        started,
-        out,
-        err,
-        memory_backend,
-        pids_backend,
-    }))
+    Ok(finish(
+        &sb,
+        &policy,
+        FinishInput {
+            events,
+            cgroup_report,
+            cg_events,
+            cg_peak,
+            parent_killed,
+            started,
+            out,
+            err,
+            memory_backend,
+            pids_backend,
+        },
+    ))
 }
 
 /// Reads what is already buffered in a pipe, without waiting for more.
 fn drain(c: &mut Capture) {
     if let Ok(flags) = fcntl(&c.fd, FcntlArg::F_GETFL) {
-        let _ = fcntl(&c.fd, FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK));
+        let _ = fcntl(
+            &c.fd,
+            FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+        );
     }
     for _ in 0..65_536 {
         let mut probe = [PollFd::new(c.fd.as_fd(), PollFlags::POLLIN)];
@@ -517,8 +545,16 @@ fn open_cgroup(
     disabled: &BTreeSet<Layer>,
     wanted: bool,
 ) -> Result<(Option<Cgroup>, CgroupReport), Error> {
-    let none = |detail: String| CgroupReport { used: false, detail };
-    let attempt = (if wanted { cgroup::find_parent() } else { Err("disabled by the caller".to_string()) }).and_then(|parent| {
+    let none = |detail: String| CgroupReport {
+        used: false,
+        detail,
+    };
+    let attempt = (if wanted {
+        cgroup::find_parent()
+    } else {
+        Err("disabled by the caller".to_string())
+    })
+    .and_then(|parent| {
         Cgroup::create(&parent)
             .map_err(|e| format!("cannot create a cgroup in {}: {e}", parent.display()))
             .map(|cg| (cg, parent))
@@ -532,7 +568,10 @@ fn open_cgroup(
             Ok((Some(cg), report))
         }
         Err(reason) if policy.require.cgroup && !disabled.contains(&Layer::Memory) => {
-            Err(Error::Setup(SetupError::new("cgroup", format!("{reason} (policy `require.cgroup` is true)"))))
+            Err(Error::Setup(SetupError::new(
+                "cgroup",
+                format!("{reason} (policy `require.cgroup` is true)"),
+            )))
         }
         Err(reason) => Ok((None, none(reason))),
     }
@@ -556,24 +595,45 @@ fn finish(sb: &Sandbox, policy: &Policy, f: FinishInput) -> Outcome {
     let mut exited = None;
     for ev in &f.events {
         match ev {
-            Event::Layer { layer, state, detail } => {
+            Event::Layer {
+                layer,
+                state,
+                detail,
+            } => {
                 layers.retain(|l| l.layer != *layer);
-                layers.push(LayerReport { layer: *layer, state: *state, detail: detail.clone() });
+                layers.push(LayerReport {
+                    layer: *layer,
+                    state: *state,
+                    detail: detail.clone(),
+                });
             }
             Event::Exited { .. } => exited = Some(ev.clone()),
             _ => {}
         }
     }
-    let env_state = if sb.disabled.contains(&Layer::CleanEnv) { LayerState::Disabled } else { LayerState::Active };
+    let env_state = if sb.disabled.contains(&Layer::CleanEnv) {
+        LayerState::Disabled
+    } else {
+        LayerState::Active
+    };
     if layers.iter().all(|l| l.layer != Layer::CleanEnv) {
-        layers.push(LayerReport { layer: Layer::CleanEnv, state: env_state, detail: String::new() });
+        layers.push(LayerReport {
+            layer: Layer::CleanEnv,
+            state: env_state,
+            detail: String::new(),
+        });
     }
     layers.sort_by_key(|l| Layer::ALL.iter().position(|a| *a == l.layer));
 
     let (code, signal, timed_out, user_us, sys_us, rss_kb) = match exited {
-        Some(Event::Exited { code, signal, timed_out, user_us, sys_us, max_rss_kb }) => {
-            (code, signal, timed_out, user_us, sys_us, max_rss_kb)
-        }
+        Some(Event::Exited {
+            code,
+            signal,
+            timed_out,
+            user_us,
+            sys_us,
+            max_rss_kb,
+        }) => (code, signal, timed_out, user_us, sys_us, max_rss_kb),
         _ => (None, Some(Signal::SIGKILL as i32), f.parent_killed, 0, 0, 0),
     };
 
@@ -591,7 +651,11 @@ fn finish(sb: &Sandbox, policy: &Policy, f: FinishInput) -> Outcome {
     match signal {
         Some(s) if s == Signal::SIGXCPU as i32 => hit.push("cpu_time".into()),
         Some(s) if s == Signal::SIGKILL as i32 && !timed_out => {
-            if policy.limits.cpu_time.is_some_and(|t| cpu_secs >= t.0.as_secs()) {
+            if policy
+                .limits
+                .cpu_time
+                .is_some_and(|t| cpu_secs >= t.0.as_secs())
+            {
                 hit.push("cpu_time".into());
             }
         }
@@ -606,14 +670,23 @@ fn finish(sb: &Sandbox, policy: &Policy, f: FinishInput) -> Outcome {
         Backend::None => "none",
     };
     let mut limit_backends = BTreeMap::new();
-    limit_backends.insert("memory".to_string(), backend_name(f.memory_backend, false).to_string());
-    limit_backends.insert("pids".to_string(), backend_name(f.pids_backend, false).to_string());
+    limit_backends.insert(
+        "memory".to_string(),
+        backend_name(f.memory_backend, false).to_string(),
+    );
+    limit_backends.insert(
+        "pids".to_string(),
+        backend_name(f.pids_backend, false).to_string(),
+    );
     for (name, set) in [
         ("cpu_time", policy.limits.cpu_time.is_some()),
         ("file_size", policy.limits.file_size.is_some()),
         ("open_files", policy.limits.open_files.is_some()),
     ] {
-        limit_backends.insert(name.to_string(), if set { "rlimit" } else { "none" }.to_string());
+        limit_backends.insert(
+            name.to_string(),
+            if set { "rlimit" } else { "none" }.to_string(),
+        );
     }
 
     let (peak, source) = match f.cg_peak {

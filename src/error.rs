@@ -22,7 +22,9 @@ impl SetupError {
     }
 
     /// Returns a closure that wraps any displayable error for `layer`.
-    pub fn from<E: std::fmt::Display>(layer: impl std::fmt::Display + Copy) -> impl Fn(E) -> SetupError {
+    pub fn from<E: std::fmt::Display>(
+        layer: impl std::fmt::Display + Copy,
+    ) -> impl Fn(E) -> SetupError {
         move |e| SetupError::new(layer, e)
     }
 }

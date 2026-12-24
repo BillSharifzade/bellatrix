@@ -44,7 +44,9 @@ pub const EXIT_SETUP_FAILED: i32 = 125;
 
 fn emit(event: &Event) {
     let Some(fd) = STATUS.get() else { return };
-    let Ok(mut line) = serde_json::to_vec(event) else { return };
+    let Ok(mut line) = serde_json::to_vec(event) else {
+        return;
+    };
     line.push(b'\n');
     let mut rest = line.as_slice();
     while !rest.is_empty() {
@@ -69,7 +71,11 @@ impl Ctx {
     /// Reports a layer, turning "active" into "disabled" when a control
     /// switched it off.
     fn layer(&self, l: Layer, state: LayerState, detail: impl Into<String>) {
-        let state = if self.off(l) { LayerState::Disabled } else { state };
+        let state = if self.off(l) {
+            LayerState::Disabled
+        } else {
+            state
+        };
         emit(&Event::Layer {
             layer: l,
             state,
@@ -99,7 +105,9 @@ fn read_config() -> Result<InitConfig, SetupError> {
     let mut file = fs::File::from(cfg_fd);
     file.rewind().map_err(fail)?;
     let mut buf = Vec::new();
-    file.take(MAX_CONFIG + 1).read_to_end(&mut buf).map_err(fail)?;
+    file.take(MAX_CONFIG + 1)
+        .read_to_end(&mut buf)
+        .map_err(fail)?;
     if buf.len() as u64 > MAX_CONFIG {
         return Err(SetupError::new("config", "configuration is too large"));
     }
@@ -109,7 +117,8 @@ fn read_config() -> Result<InitConfig, SetupError> {
 fn helper() -> Result<i32, SetupError> {
     let cfg = read_config()?;
     let ctx = Ctx { cfg };
-    sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None).map_err(SetupError::from("signals"))?;
+    sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
+        .map_err(SetupError::from("signals"))?;
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(SetupError::from("pdeathsig"))?;
     if !ctx.off(Layer::FdClose) {
         sys::close_from(4).map_err(SetupError::from(Layer::FdClose))?;
@@ -129,12 +138,15 @@ fn helper() -> Result<i32, SetupError> {
     want(!ctx.off(Layer::PidNs), CloneFlags::CLONE_NEWPID);
     want(!ctx.off(Layer::IpcNs), CloneFlags::CLONE_NEWIPC);
     want(!ctx.off(Layer::UtsNs), CloneFlags::CLONE_NEWUTS);
-    let own_net = ctx.cfg.policy.network.mode != crate::policy::NetMode::Host && !ctx.off(Layer::NetNs);
+    let own_net =
+        ctx.cfg.policy.network.mode != crate::policy::NetMode::Host && !ctx.off(Layer::NetNs);
     want(own_net, CloneFlags::CLONE_NEWNET);
     unshare(flags).map_err(|e| {
         SetupError::new(
             Layer::UserNs,
-            format!("unshare failed: {e}. Unprivileged user namespaces may be disabled on this host"),
+            format!(
+                "unshare failed: {e}. Unprivileged user namespaces may be disabled on this host"
+            ),
         )
     })?;
 
@@ -184,7 +196,8 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL).map_err(SetupError::from("pdeathsig"))?;
 
     if !ctx.off(Layer::UtsNs) {
-        nix::unistd::sethostname(&cfg.policy.process.hostname).map_err(SetupError::from(Layer::UtsNs))?;
+        nix::unistd::sethostname(&cfg.policy.process.hostname)
+            .map_err(SetupError::from(Layer::UtsNs))?;
     }
     if cfg.policy.network.mode == crate::policy::NetMode::Loopback && !ctx.off(Layer::NetNs) {
         sys::loopback_up().map_err(|e| SetupError::new(Layer::NetNs, format!("loopback: {e}")))?;
@@ -197,14 +210,30 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
         disabled: &cfg.disabled,
         pid_ns: !ctx.off(Layer::PidNs),
     })?;
-    ctx.layer(Layer::MountNs, LayerState::Active, format!("{} mounts", cfg.layout.binds.len()));
+    ctx.layer(
+        Layer::MountNs,
+        LayerState::Active,
+        format!("{} mounts", cfg.layout.binds.len()),
+    );
     // Without the mount namespace there is no new root, so the layers that
     // shape it did not apply either. Say so instead of reporting them active.
-    let rooted = if ctx.off(Layer::MountNs) { LayerState::Disabled } else { LayerState::Active };
+    let rooted = if ctx.off(Layer::MountNs) {
+        LayerState::Disabled
+    } else {
+        LayerState::Active
+    };
     ctx.layer(Layer::RoMounts, rooted, "");
-    let noexec = if cfg.policy.filesystem.exec_writable { "off by policy" } else { "" };
+    let noexec = if cfg.policy.filesystem.exec_writable {
+        "off by policy"
+    } else {
+        ""
+    };
     ctx.layer(Layer::NoexecMounts, rooted, noexec);
-    ctx.layer(Layer::BindCheck, rooted, "openat2 NO_SYMLINKS + inode check");
+    ctx.layer(
+        Layer::BindCheck,
+        rooted,
+        "openat2 NO_SYMLINKS + inode check",
+    );
     ctx.layer(Layer::ProcSubset, rooted, "");
 
     nix::sys::prctl::set_no_new_privs().map_err(SetupError::from(Layer::NoNewPrivs))?;
@@ -212,7 +241,11 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
     if !ctx.off(Layer::Caps) {
         sys::drop_all_capabilities().map_err(SetupError::from(Layer::Caps))?;
     }
-    ctx.layer(Layer::Caps, LayerState::Active, "bounding, ambient and permitted sets cleared");
+    ctx.layer(
+        Layer::Caps,
+        LayerState::Active,
+        "bounding, ambient and permitted sets cleared",
+    );
 
     let mut mask = SigSet::empty();
     mask.add(Signal::SIGCHLD);
@@ -261,7 +294,10 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
         }
         let wait_ms = i32::try_from((deadline - now).as_millis().min(60_000)).unwrap_or(60_000);
         let mut fds = [PollFd::new(sfd.as_fd(), PollFlags::POLLIN)];
-        let _ = poll(&mut fds, PollTimeout::try_from(wait_ms).unwrap_or(PollTimeout::NONE));
+        let _ = poll(
+            &mut fds,
+            PollTimeout::try_from(wait_ms).unwrap_or(PollTimeout::NONE),
+        );
         while let Ok(Some(_)) = sfd.read_signal() {}
     }
 
@@ -269,7 +305,15 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
     if !ctx.off(Layer::TreeKill) || !ctx.off(Layer::PidNs) {
         kill_tree(ctx, child);
     }
-    ctx.layer(Layer::TreeKill, LayerState::Active, if ctx.off(Layer::PidNs) { "process group" } else { "PID namespace" });
+    ctx.layer(
+        Layer::TreeKill,
+        LayerState::Active,
+        if ctx.off(Layer::PidNs) {
+            "process group"
+        } else {
+            "PID namespace"
+        },
+    );
 
     let (code, signal) = match status {
         Some(WaitStatus::Exited(_, c)) => (Some(c), None),
@@ -277,14 +321,18 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
         _ => (None, Some(Signal::SIGKILL as i32)),
     };
     let usage = getrusage(UsageWho::RUSAGE_CHILDREN).ok();
-    let micros = |t: nix::sys::time::TimeVal| u64::try_from(t.tv_sec() * 1_000_000 + t.tv_usec()).unwrap_or(0);
+    let micros = |t: nix::sys::time::TimeVal| {
+        u64::try_from(t.tv_sec() * 1_000_000 + t.tv_usec()).unwrap_or(0)
+    };
     emit(&Event::Exited {
         code,
         signal,
         timed_out,
         user_us: usage.as_ref().map_or(0, |u| micros(u.user_time())),
         sys_us: usage.as_ref().map_or(0, |u| micros(u.system_time())),
-        max_rss_kb: usage.as_ref().map_or(0, |u| u64::try_from(u.max_rss()).unwrap_or(0)),
+        max_rss_kb: usage
+            .as_ref()
+            .map_or(0, |u| u64::try_from(u.max_rss()).unwrap_or(0)),
     });
     Ok(code.unwrap_or_else(|| 128 + signal.unwrap_or(9)))
 }
@@ -304,15 +352,16 @@ fn kill_tree(ctx: &Ctx, program: Pid) {
 
 fn find_program(argv0: &str, env: &[(String, String)]) -> Result<PathBuf, SetupError> {
     let exec_err = |m: String| SetupError::new("exec", m);
-    let is_exec = |p: &Path| {
-        nix::unistd::access(p, nix::unistd::AccessFlags::X_OK).is_ok() && p.is_file()
-    };
+    let is_exec =
+        |p: &Path| nix::unistd::access(p, nix::unistd::AccessFlags::X_OK).is_ok() && p.is_file();
     if argv0.contains('/') {
         let p = PathBuf::from(argv0);
         return if is_exec(&p) {
             Ok(p)
         } else {
-            Err(exec_err(format!("`{argv0}` not found or not executable inside the sandbox")))
+            Err(exec_err(format!(
+                "`{argv0}` not found or not executable inside the sandbox"
+            )))
         };
     }
     let path = env
@@ -323,7 +372,11 @@ fn find_program(argv0: &str, env: &[(String, String)]) -> Result<PathBuf, SetupE
         .filter(|d| !d.is_empty())
         .map(|d| Path::new(d).join(argv0))
         .find(|p| is_exec(p))
-        .ok_or_else(|| exec_err(format!("`{argv0}` not found in PATH ({path}) inside the sandbox")))
+        .ok_or_else(|| {
+            exec_err(format!(
+                "`{argv0}` not found in PATH ({path}) inside the sandbox"
+            ))
+        })
 }
 
 fn to_cstring(s: &str, what: &str) -> Result<CString, SetupError> {
@@ -334,10 +387,17 @@ fn to_cstring(s: &str, what: &str) -> Result<CString, SetupError> {
 fn program(ctx: &Ctx) -> Result<(), SetupError> {
     let cfg = &ctx.cfg;
     let p = &cfg.policy;
-    let argv0 = cfg.argv.first().ok_or_else(|| SetupError::new("exec", "empty command"))?;
+    let argv0 = cfg
+        .argv
+        .first()
+        .ok_or_else(|| SetupError::new("exec", "empty command"))?;
     let path = find_program(argv0, &cfg.env)?;
     let c_path = to_cstring(&path.to_string_lossy(), "program path")?;
-    let c_args = cfg.argv.iter().map(|a| to_cstring(a, "argument")).collect::<Result<Vec<_>, _>>()?;
+    let c_args = cfg
+        .argv
+        .iter()
+        .map(|a| to_cstring(a, "argument"))
+        .collect::<Result<Vec<_>, _>>()?;
     let c_env = cfg
         .env
         .iter()
@@ -345,9 +405,18 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
         .collect::<Result<Vec<_>, _>>()?;
 
     setsid().map_err(SetupError::from("session"))?;
-    ctx.layer(Layer::CleanEnv, LayerState::Active, format!("{} variables", cfg.env.len()));
+    ctx.layer(
+        Layer::CleanEnv,
+        LayerState::Active,
+        format!("{} variables", cfg.env.len()),
+    );
 
-    let limit = |layer: Layer, res: Resource, soft: u64, hard: u64, detail: &str| -> Result<(), SetupError> {
+    let limit = |layer: Layer,
+                 res: Resource,
+                 soft: u64,
+                 hard: u64,
+                 detail: &str|
+     -> Result<(), SetupError> {
         if ctx.off(layer) {
             ctx.layer(layer, LayerState::Disabled, "");
             return Ok(());
@@ -361,26 +430,64 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
     match p.limits.cpu_time {
         Some(t) => {
             let s = t.0.as_secs();
-            limit(Layer::CpuTime, Resource::RLIMIT_CPU, s, s + 1, &format!("RLIMIT_CPU {s}s"))?;
+            limit(
+                Layer::CpuTime,
+                Resource::RLIMIT_CPU,
+                s,
+                s + 1,
+                &format!("RLIMIT_CPU {s}s"),
+            )?;
         }
         None => unlimited(Layer::CpuTime),
     }
     match p.limits.file_size {
-        Some(s) => limit(Layer::FileSize, Resource::RLIMIT_FSIZE, s.0, s.0, &format!("RLIMIT_FSIZE {s}"))?,
+        Some(s) => limit(
+            Layer::FileSize,
+            Resource::RLIMIT_FSIZE,
+            s.0,
+            s.0,
+            &format!("RLIMIT_FSIZE {s}"),
+        )?,
         None => unlimited(Layer::FileSize),
     }
     match p.limits.open_files {
-        Some(n) => limit(Layer::OpenFiles, Resource::RLIMIT_NOFILE, u64::from(n), u64::from(n), &format!("RLIMIT_NOFILE {n}"))?,
+        Some(n) => limit(
+            Layer::OpenFiles,
+            Resource::RLIMIT_NOFILE,
+            u64::from(n),
+            u64::from(n),
+            &format!("RLIMIT_NOFILE {n}"),
+        )?,
         None => unlimited(Layer::OpenFiles),
     }
     match (p.limits.memory, cfg.memory_backend) {
-        (Some(m), Backend::Rlimit) => limit(Layer::Memory, Resource::RLIMIT_AS, m.0, m.0, &format!("RLIMIT_AS {m} (address space, approximate)"))?,
-        (Some(m), Backend::Cgroup) => ctx.layer(Layer::Memory, LayerState::Active, format!("cgroup memory.max {m}")),
+        (Some(m), Backend::Rlimit) => limit(
+            Layer::Memory,
+            Resource::RLIMIT_AS,
+            m.0,
+            m.0,
+            &format!("RLIMIT_AS {m} (address space, approximate)"),
+        )?,
+        (Some(m), Backend::Cgroup) => ctx.layer(
+            Layer::Memory,
+            LayerState::Active,
+            format!("cgroup memory.max {m}"),
+        ),
         _ => unlimited(Layer::Memory),
     }
     match (p.limits.pids, cfg.pids_backend) {
-        (Some(n), Backend::Rlimit) => limit(Layer::Pids, Resource::RLIMIT_NPROC, u64::from(n), u64::from(n), &format!("RLIMIT_NPROC {n}"))?,
-        (Some(n), Backend::Cgroup) => ctx.layer(Layer::Pids, LayerState::Active, format!("cgroup pids.max {n}")),
+        (Some(n), Backend::Rlimit) => limit(
+            Layer::Pids,
+            Resource::RLIMIT_NPROC,
+            u64::from(n),
+            u64::from(n),
+            &format!("RLIMIT_NPROC {n}"),
+        )?,
+        (Some(n), Backend::Cgroup) => ctx.layer(
+            Layer::Pids,
+            LayerState::Active,
+            format!("cgroup pids.max {n}"),
+        ),
         _ => unlimited(Layer::Pids),
     }
     ctx.layer(
@@ -390,7 +497,13 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
     );
 
     chdir(&p.process.cwd).map_err(|e| {
-        SetupError::new("cwd", format!("{}: {e} (the directory must exist inside the sandbox)", p.process.cwd.display()))
+        SetupError::new(
+            "cwd",
+            format!(
+                "{}: {e} (the directory must exist inside the sandbox)",
+                p.process.cwd.display()
+            ),
+        )
     })?;
 
     match sys::landlock_abi() {
@@ -400,7 +513,11 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
                 ctx.layer(Layer::Landlock, LayerState::Disabled, "");
             } else {
                 landlock::apply(&rules, abi).map_err(SetupError::from(Layer::Landlock))?;
-                ctx.layer(Layer::Landlock, LayerState::Active, format!("ABI {abi}, {} rules", rules.len()));
+                ctx.layer(
+                    Layer::Landlock,
+                    LayerState::Active,
+                    format!("ABI {abi}, {} rules", rules.len()),
+                );
             }
         }
         None if cfg.landlock_required => {
@@ -409,7 +526,11 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
                 "the kernel has no Landlock (policy `require.landlock` is true)",
             ));
         }
-        None => ctx.layer(Layer::Landlock, LayerState::Unavailable, "kernel has no Landlock"),
+        None => ctx.layer(
+            Layer::Landlock,
+            LayerState::Unavailable,
+            "kernel has no Landlock",
+        ),
     }
 
     if ctx.off(Layer::Caps) {
@@ -423,7 +544,11 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
         ctx.layer(Layer::FdClose, LayerState::Disabled, "");
     } else {
         sys::close_from(4).map_err(SetupError::from(Layer::FdClose))?;
-        ctx.layer(Layer::FdClose, LayerState::Active, "descriptors 4 and up closed");
+        ctx.layer(
+            Layer::FdClose,
+            LayerState::Active,
+            "descriptors 4 and up closed",
+        );
     }
 
     if ctx.off(Layer::Seccomp) {
@@ -434,13 +559,21 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
         ctx.layer(
             Layer::Seccomp,
             LayerState::Active,
-            format!("{:?}, {} syscalls allowed", p.seccomp.profile, prog.allowed_count()),
+            format!(
+                "{:?}, {} syscalls allowed",
+                p.seccomp.profile,
+                prog.allowed_count()
+            ),
         );
     }
 
     let err = execve(&c_path, &c_args, &c_env).err();
     Err(SetupError::new(
         "exec",
-        format!("{}: {}", path.display(), err.map_or_else(|| "failed".to_string(), |e| e.to_string())),
+        format!(
+            "{}: {}",
+            path.display(),
+            err.map_or_else(|| "failed".to_string(), |e| e.to_string())
+        ),
     ))
 }

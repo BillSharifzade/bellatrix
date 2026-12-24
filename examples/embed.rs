@@ -30,7 +30,11 @@ fn main() {
                 "exit {:?}, {:.1} ms, {} layers active",
                 out.report.exit_code,
                 out.report.wall_ms,
-                out.report.layers.iter().filter(|l| l.state == bellatrix::LayerState::Active).count()
+                out.report
+                    .layers
+                    .iter()
+                    .filter(|l| l.state == bellatrix::LayerState::Active)
+                    .count()
             );
         }
         // The program was not started. The error names the layer that failed.
