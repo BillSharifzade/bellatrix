@@ -57,7 +57,6 @@ pub struct Outcome {
 }
 
 /// Builds and runs one sandboxed command.
-#[derive(Debug, Clone)]
 pub struct Sandbox {
     policy: Policy,
     argv: Vec<String>,
@@ -66,6 +65,7 @@ pub struct Sandbox {
     stdout: Output,
     stderr: Output,
     ambient: Vec<(String, String)>,
+    hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Sandbox {
@@ -79,6 +79,7 @@ impl Sandbox {
             stdout: Output::Inherit,
             stderr: Output::Inherit,
             ambient: Vec::new(),
+            hook: None,
         }
     }
 
@@ -140,6 +141,15 @@ impl Sandbox {
     #[must_use]
     pub fn ambient_env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Sandbox {
         self.ambient.extend(vars);
+        self
+    }
+
+    /// Runs `f` after the policy's paths are resolved and just before the
+    /// helper starts. This is a seam for tests of races between resolving a
+    /// path and mounting it: `f` can change the filesystem at the worst moment.
+    #[must_use]
+    pub fn before_spawn(mut self, f: Box<dyn FnOnce() + Send>) -> Sandbox {
+        self.hook = Some(f);
         self
     }
 
@@ -255,7 +265,7 @@ impl Capture {
     }
 }
 
-fn run(sb: Sandbox) -> Result<Outcome, Error> {
+fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
     let started = Instant::now();
     sb.policy.validate()?;
     if sb.argv.is_empty() || sb.argv.iter().any(|a| a.contains('\0')) {
@@ -341,6 +351,9 @@ fn run(sb: Sandbox) -> Result<Outcome, Error> {
             (cfg_high.as_raw_fd(), CONFIG_FD as RawFd),
         ],
     );
+    if let Some(hook) = sb.hook.take() {
+        hook();
+    }
     let mut child = cmd.spawn().map_err(|e| Error::Helper(format!("cannot start helper: {e}")))?;
     drop((status_high, cfg_high, cfg_fd));
 
@@ -448,7 +461,7 @@ fn run(sb: Sandbox) -> Result<Outcome, Error> {
         _ => None,
     }) {
         if let Some(cg) = cgroup {
-            cg.remove();
+            cg.remove(true);
         }
         return Err(Error::Setup(e));
     }
@@ -456,7 +469,7 @@ fn run(sb: Sandbox) -> Result<Outcome, Error> {
     let cg_events = cgroup.as_ref().map(Cgroup::events).unwrap_or_default();
     let cg_peak = cgroup.as_ref().and_then(Cgroup::peak_memory);
     if let Some(cg) = cgroup {
-        cg.remove();
+        cg.remove(!sb.disabled.contains(&Layer::TreeKill));
     }
     drop(tmp);
 

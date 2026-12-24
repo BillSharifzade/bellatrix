@@ -8,11 +8,21 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 const ROOT: &str = "/sys/fs/cgroup";
 static COUNTER: AtomicU32 = AtomicU32::new(0);
+/// Names of cgroups this process created and has not finished with.
+static LIVE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn live(f: impl FnOnce(&mut HashSet<String>)) {
+    if let Ok(mut g) = LIVE.lock() {
+        f(g.get_or_insert_with(HashSet::new));
+    }
+}
 
 /// Counters the kernel keeps about a cgroup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,9 +76,14 @@ fn write(path: &Path, value: &str) -> io::Result<()> {
 impl Cgroup {
     /// Creates `bellatrix-<pid>-<n>` under `parent`.
     pub fn create(parent: &Path) -> io::Result<Cgroup> {
+        sweep(parent);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("bellatrix-{}-{n}", std::process::id()));
+        let name = format!("bellatrix-{}-{n}", std::process::id());
+        let path = parent.join(&name);
         fs::create_dir(&path)?;
+        live(|set| {
+            set.insert(name);
+        });
         Ok(Cgroup { path })
     }
 
@@ -116,15 +131,49 @@ impl Cgroup {
         let _ = write(&self.path.join("cgroup.kill"), "1");
     }
 
-    /// Kills everything and removes the directory.
-    pub fn remove(self) {
-        self.kill_all();
-        for _ in 0..200 {
+    /// Removes the directory, killing everything in it first when `kill` is
+    /// true. A cgroup that still has processes cannot be removed; it is left
+    /// for [`sweep`] to collect once they are gone.
+    pub fn remove(self, kill: bool) {
+        if kill {
+            self.kill_all();
+        }
+        let tries = if kill { 200 } else { 2 };
+        for _ in 0..tries {
             match fs::remove_dir(&self.path) {
-                Ok(()) => return,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
+        }
+        if let Some(name) = self.path.file_name().and_then(|n| n.to_str()) {
+            live(|set| {
+                set.remove(name);
+            });
+        }
+    }
+}
+
+/// Removes empty cgroups that earlier runs left behind: those whose owner
+/// process is gone, and this process's own that are no longer in use. A cgroup
+/// with processes in it cannot be removed, so nothing running is affected.
+pub fn sweep(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    let me = std::process::id();
+    let mut mine: HashSet<String> = HashSet::new();
+    live(|set| mine = set.clone());
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("bellatrix-")
+            .and_then(|r| r.split('-').next())
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stale = if pid == me { !mine.contains(&name) } else { !Path::new(&format!("/proc/{pid}")).exists() };
+        if stale {
+            let _ = fs::remove_dir(e.path());
         }
     }
 }

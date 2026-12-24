@@ -10,9 +10,11 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("bellatrix supports Linux on x86_64 only");
 
+pub mod bench;
 pub mod capabilities;
 pub mod cgroup;
 pub mod error;
+pub mod explain;
 mod init;
 pub mod landlock;
 pub mod layer;
@@ -44,6 +46,7 @@ pub fn dispatch() {
         match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
             Some("init") => std::process::exit(init::run()),
             Some("userns-check") => std::process::exit(capabilities::namespace_check_main()),
+            Some(mode @ ("bench-syscalls" | "bench-cpu")) => std::process::exit(bench::work_main(mode)),
             _ => {}
         }
     }

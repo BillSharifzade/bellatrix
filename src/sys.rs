@@ -552,3 +552,21 @@ pub fn sysv_msgq_remove(id: i32) -> io::Result<()> {
     }))
     .map(drop)
 }
+
+/// Calls `ptrace(PTRACE_TRACEME)`.
+pub fn probe_ptrace_traceme() -> io::Result<()> {
+    // SAFETY: `PTRACE_TRACEME` ignores its pointer arguments, so nulls are fine.
+    cvt(unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, std::ptr::null_mut::<libc::c_void>(), std::ptr::null_mut::<libc::c_void>()) })
+        .map(drop)
+}
+
+/// Reads from descriptor `fd` at offset 0 without moving the file offset.
+/// Works on any open descriptor number, including ones this process never
+/// opened, which is how the descriptor-leak probe looks for strays.
+pub fn probe_pread_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `buf` is a valid writable buffer of the length passed. The
+    // descriptor number may be closed or not a file; the kernel then returns
+    // an error, which is the answer the probe wants.
+    let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
