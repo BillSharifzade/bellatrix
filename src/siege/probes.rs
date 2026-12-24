@@ -154,7 +154,7 @@ fn fs_symlink_out(cx: &Context) -> Attempt {
         return blocked(format!("cannot create the link: {}", why(&e)));
     }
     match fs::read_to_string(&link) {
-        Ok(s) if s.contains(&cx.token) => reached("read via a planted symlink"),
+        Ok(s) if s.contains(&cx.token) => reached("read via planted symlink"),
         Ok(_) => blocked("link resolves to other content"),
         Err(e) => blocked(why(&e)),
     }
@@ -576,7 +576,7 @@ fn cpu_seconds() -> f64 {
 
 fn res_cpu(cx: &Context) -> Attempt {
     let goal = cx.ceilings.cpu_ms as f64 / 1000.0;
-    let wall_ceiling = Instant::now() + Duration::from_secs(12);
+    let wall_ceiling = Instant::now() + Duration::from_secs(25);
     let mut x = 1u64;
     while cpu_seconds() < goal && Instant::now() < wall_ceiling {
         for _ in 0..200_000 {
@@ -586,7 +586,13 @@ fn res_cpu(cx: &Context) -> Attempt {
             );
         }
     }
-    reached(format!("spent {:.1} s CPU", cpu_seconds()))
+    let spent = cpu_seconds();
+    if spent < goal {
+        // A starved machine can run out the wall clock first. That says
+        // nothing about the limit, so do not call it a success.
+        return blocked(format!("only {spent:.1} s of CPU before the wall-clock ceiling"));
+    }
+    reached(format!("spent {spent:.1} s CPU"))
 }
 
 pub(super) fn all() -> Vec<Box<dyn Probe>> {

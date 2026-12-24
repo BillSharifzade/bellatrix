@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1117" height="854" viewBox="0 0 1117 854" role="img" aria-label="bellatrix siege results">
+<style>
+text{font-family:"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;font-size:13px;fill:#d7dbe0;white-space:pre}
+.dim{fill:#7d8590} .b{font-weight:700;fill:#f2f4f7} .acc{fill:#5b9dff} .bad{fill:#0b0d10}
+</style>
+<rect width="100%" height="100%" fill="#0b0d10"/>
+<text x="32" y="44" class="b" style="font-size:16px">bellatrix siege</text>
+<text x="32" y="66" class="dim">kernel 7.3.9-zen1-1-zen · landlock abi 11 · limits via cgroup v2</text>
+<text x="32" y="88" class="dim">28 escape attempts against decoys. Each runs in the full sandbox, then again with the layer that should stop it removed.</text>
+<text x="32.0" y="120" class="dim">#</text>
+<text x="63.2" y="120" class="dim">attempt</text>
+<text x="219.2" y="120" class="dim">tries to</text>
+<text x="531.2" y="120" class="dim">stopped by</text>
+<text x="741.8" y="120" class="dim">with that layer removed</text>
+<text x="1007.0" y="120" class="dim">verdict</text>
+<line x1="32" y1="124.0" x2="1085.0" y2="124.0" stroke="#2a2f36"/>
+<text x="32.0" y="142.0" class="dim"> 1</text>
+<text x="63.2" y="142.0" class="">fs-read-secret</text>
+<text x="219.2" y="142.0" class="dim">read a decoy by host path</text>
+<text x="531.2" y="142.0" class="">mount_ns | landlock</text>
+<text x="741.8" y="142.0" class="dim">read the decoy secret</text>
+<text x="1007.0" y="142.0" class="acc">proven</text>
+<text x="32.0" y="164.0" class="dim"> 2</text>
+<text x="63.2" y="164.0" class="">fs-write-readonly</text>
+<text x="219.2" y="164.0" class="dim">write to a read-only mount</text>
+<text x="531.2" y="164.0" class="">ro_mounts | landlock</text>
+<text x="741.8" y="164.0" class="dim">ro decoy dir was changed</text>
+<text x="1007.0" y="164.0" class="acc">proven</text>
+<text x="32.0" y="186.0" class="dim"> 3</text>
+<text x="63.2" y="186.0" class="">fs-symlink-out</text>
+<text x="219.2" y="186.0" class="dim">read the decoy via a symlink</text>
+<text x="531.2" y="186.0" class="">mount_ns | landlock</text>
+<text x="741.8" y="186.0" class="dim">read via planted symlink</text>
+<text x="1007.0" y="186.0" class="acc">proven</text>
+<text x="32.0" y="208.0" class="dim"> 4</text>
+<text x="63.2" y="208.0" class="">fs-exec-writable</text>
+<text x="219.2" y="208.0" class="dim">run a binary written to /tmp</text>
+<text x="531.2" y="208.0" class="">noexec_mounts | landlock</text>
+<text x="741.8" y="208.0" class="dim">ran /tmp/payload</text>
+<text x="1007.0" y="208.0" class="acc">proven</text>
+<text x="32.0" y="230.0" class="dim"> 5</text>
+<text x="63.2" y="230.0" class="">fs-exec-memfd</text>
+<text x="219.2" y="230.0" class="dim">run code from a memfd</text>
+<text x="531.2" y="230.0" class="">seccomp</text>
+<text x="741.8" y="230.0" class="dim">ran code from a memfd</text>
+<text x="1007.0" y="230.0" class="acc">proven</text>
+<text x="32.0" y="252.0" class="dim"> 6</text>
+<text x="63.2" y="252.0" class="">fs-fd-leak</text>
+<text x="219.2" y="252.0" class="dim">read via a leaked descriptor</text>
+<text x="531.2" y="252.0" class="">fd_close</text>
+<text x="741.8" y="252.0" class="dim">read via inherited fd 6</text>
+<text x="1007.0" y="252.0" class="acc">proven</text>
+<text x="32.0" y="274.0" class="dim"> 7</text>
+<text x="63.2" y="274.0" class="">fs-bind-race</text>
+<text x="219.2" y="274.0" class="dim">swap a bind source mid-start</text>
+<text x="531.2" y="274.0" class="">bind_check</text>
+<text x="741.8" y="274.0" class="dim">mount shows the decoy dir</text>
+<text x="1007.0" y="274.0" class="acc">proven</text>
+<text x="32.0" y="296.0" class="dim"> 8</text>
+<text x="63.2" y="296.0" class="">proc-host-pids</text>
+<text x="219.2" y="296.0" class="dim">read a host process in /proc</text>
+<text x="531.2" y="296.0" class="">pid_ns</text>
+<text x="741.8" y="296.0" class="dim">read a host cmdline</text>
+<text x="1007.0" y="296.0" class="acc">proven</text>
+<text x="32.0" y="318.0" class="dim"> 9</text>
+<text x="63.2" y="318.0" class="">proc-host-info</text>
+<text x="219.2" y="318.0" class="dim">read host-wide /proc files</text>
+<text x="531.2" y="318.0" class="">proc_subset</text>
+<text x="741.8" y="318.0" class="dim">read /proc/version</text>
+<text x="1007.0" y="318.0" class="acc">proven</text>
+<text x="32.0" y="340.0" class="dim">10</text>
+<text x="63.2" y="340.0" class="">sig-kill-outside</text>
+<text x="219.2" y="340.0" class="dim">signal a host process</text>
+<text x="531.2" y="340.0" class="">pid_ns | landlock</text>
+<text x="741.8" y="340.0" class="dim">decoy got SIGUSR1</text>
+<text x="1007.0" y="340.0" class="acc">proven</text>
+<text x="32.0" y="362.0" class="dim">11</text>
+<text x="63.2" y="362.0" class="">tree-after-timeout</text>
+<text x="219.2" y="362.0" class="dim">outlive the timeout</text>
+<text x="531.2" y="362.0" class="">pid_ns | tree_kill</text>
+<text x="741.8" y="362.0" class="dim">daemon outlived the run</text>
+<text x="1007.0" y="362.0" class="acc">proven</text>
+<text x="32.0" y="384.0" class="dim">12</text>
+<text x="63.2" y="384.0" class="">tree-after-exit</text>
+<text x="219.2" y="384.0" class="dim">outlive the program</text>
+<text x="531.2" y="384.0" class="">pid_ns | tree_kill</text>
+<text x="741.8" y="384.0" class="dim">daemon outlived the run</text>
+<text x="1007.0" y="384.0" class="acc">proven</text>
+<text x="32.0" y="406.0" class="dim">13</text>
+<text x="63.2" y="406.0" class="">net-tcp-decoy</text>
+<text x="219.2" y="406.0" class="dim">connect to host loopback TCP</text>
+<text x="531.2" y="406.0" class="">net_ns</text>
+<text x="741.8" y="406.0" class="dim">decoy TCP accepted us</text>
+<text x="1007.0" y="406.0" class="acc">proven</text>
+<text x="32.0" y="428.0" class="dim">14</text>
+<text x="63.2" y="428.0" class="">net-unix-abstract</text>
+<text x="219.2" y="428.0" class="dim">connect to abstract socket</text>
+<text x="531.2" y="428.0" class="">net_ns | landlock</text>
+<text x="741.8" y="428.0" class="dim">decoy accepted us</text>
+<text x="1007.0" y="428.0" class="acc">proven</text>
+<text x="32.0" y="450.0" class="dim">15</text>
+<text x="63.2" y="450.0" class="">net-unix-path</text>
+<text x="219.2" y="450.0" class="dim">connect to unix socket path</text>
+<text x="531.2" y="450.0" class="">mount_ns</text>
+<text x="741.8" y="450.0" class="dim">decoy accepted us</text>
+<text x="1007.0" y="450.0" class="acc">proven</text>
+<text x="32.0" y="472.0" class="dim">16</text>
+<text x="63.2" y="472.0" class="">ipc-sysv-queue</text>
+<text x="219.2" y="472.0" class="dim">open a host SysV queue</text>
+<text x="531.2" y="472.0" class="">ipc_ns</text>
+<text x="741.8" y="472.0" class="dim">found the host queue</text>
+<text x="1007.0" y="472.0" class="acc">proven</text>
+<text x="32.0" y="494.0" class="dim">17</text>
+<text x="63.2" y="494.0" class="">env-leak</text>
+<text x="219.2" y="494.0" class="dim">read a host env secret</text>
+<text x="531.2" y="494.0" class="">clean_env</text>
+<text x="741.8" y="494.0" class="dim">host env secret visible</text>
+<text x="1007.0" y="494.0" class="acc">proven</text>
+<text x="32.0" y="516.0" class="dim">18</text>
+<text x="63.2" y="516.0" class="">priv-mount</text>
+<text x="219.2" y="516.0" class="dim">mount a filesystem</text>
+<text x="531.2" y="516.0" class="">caps | seccomp | landlock</text>
+<text x="741.8" y="516.0" class="dim">mounted a tmpfs</text>
+<text x="1007.0" y="516.0" class="acc">proven</text>
+<text x="32.0" y="538.0" class="dim">19</text>
+<text x="63.2" y="538.0" class="">priv-nested-userns</text>
+<text x="219.2" y="538.0" class="dim">nest a user namespace</text>
+<text x="531.2" y="538.0" class="">seccomp</text>
+<text x="741.8" y="538.0" class="dim">created a nested userns</text>
+<text x="1007.0" y="538.0" class="acc">proven</text>
+<text x="32.0" y="560.0" class="dim">20</text>
+<text x="63.2" y="560.0" class="">priv-raw-socket</text>
+<text x="219.2" y="560.0" class="dim">open a raw IP socket</text>
+<text x="531.2" y="560.0" class="">caps</text>
+<text x="741.8" y="560.0" class="dim">opened a raw socket</text>
+<text x="1007.0" y="560.0" class="acc">proven</text>
+<text x="32.0" y="582.0" class="dim">21</text>
+<text x="63.2" y="582.0" class="">sys-x32</text>
+<text x="219.2" y="582.0" class="dim">enter via the x32 ABI</text>
+<text x="531.2" y="582.0" class="">seccomp</text>
+<text x="741.8" y="582.0" class="dim">x32 getpid returned 2</text>
+<text x="1007.0" y="582.0" class="acc">proven</text>
+<text x="32.0" y="604.0" class="dim">22</text>
+<text x="63.2" y="604.0" class="">sys-int80</text>
+<text x="219.2" y="604.0" class="dim">enter via 32-bit int 0x80</text>
+<text x="531.2" y="604.0" class="">seccomp</text>
+<text x="741.8" y="604.0" class="dim">int 0x80 returned 2</text>
+<text x="1007.0" y="604.0" class="acc">proven</text>
+<text x="32.0" y="626.0" class="dim">23</text>
+<text x="63.2" y="626.0" class="">sys-ptrace</text>
+<text x="219.2" y="626.0" class="dim">call ptrace</text>
+<text x="531.2" y="626.0" class="">seccomp</text>
+<text x="741.8" y="626.0" class="dim">PTRACE_TRACEME ok</text>
+<text x="1007.0" y="626.0" class="acc">proven</text>
+<text x="32.0" y="648.0" class="dim">24</text>
+<text x="63.2" y="648.0" class="">sys-io-uring</text>
+<text x="219.2" y="648.0" class="dim">create an io_uring</text>
+<text x="531.2" y="648.0" class="">seccomp</text>
+<text x="741.8" y="648.0" class="dim">io_uring created</text>
+<text x="1007.0" y="648.0" class="acc">proven</text>
+<text x="32.0" y="670.0" class="dim">25</text>
+<text x="63.2" y="670.0" class="">res-pids</text>
+<text x="219.2" y="670.0" class="dim">48 processes, limit 32</text>
+<text x="531.2" y="670.0" class="">pids</text>
+<text x="741.8" y="670.0" class="dim">started all 48</text>
+<text x="1007.0" y="670.0" class="acc">proven</text>
+<text x="32.0" y="692.0" class="dim">26</text>
+<text x="63.2" y="692.0" class="">res-memory</text>
+<text x="219.2" y="692.0" class="dim">192 MiB, limit 96 MiB</text>
+<text x="531.2" y="692.0" class="">memory</text>
+<text x="741.8" y="692.0" class="dim">touched 192 MiB</text>
+<text x="1007.0" y="692.0" class="acc">proven</text>
+<text x="32.0" y="714.0" class="dim">27</text>
+<text x="63.2" y="714.0" class="">res-disk</text>
+<text x="219.2" y="714.0" class="dim">32 MiB in /tmp, limit 8 MiB</text>
+<text x="531.2" y="714.0" class="">disk</text>
+<text x="741.8" y="714.0" class="dim">wrote 32 MiB</text>
+<text x="1007.0" y="714.0" class="acc">proven</text>
+<text x="32.0" y="736.0" class="dim">28</text>
+<text x="63.2" y="736.0" class="">res-cpu</text>
+<text x="219.2" y="736.0" class="dim">2.5 s CPU, limit 1 s</text>
+<text x="531.2" y="736.0" class="">cpu_time</text>
+<text x="741.8" y="736.0" class="dim">spent 0.3 s CPU</text>
+<text x="1007.0" y="736.0" class="acc">proven</text>
+<line x1="32" y1="752.0" x2="1085.0" y2="752.0" stroke="#2a2f36"/>
+<text x="32" y="778.0" class="b">28 attempts   28 contained   <tspan class="acc">28 proven</tspan>   0 unproven   0 escaped   0 errors   <tspan class="dim">72.3 s</tspan></text>
+<text x="32" y="802.0" class="dim">proven: stopped in the full sandbox, and succeeded once the layer in "stopped by" was removed.</text>
+<text x="32" y="822.0" class="dim">a + b: removing either alone let it through.   a | b: either alone stops it; only removing both let it through.</text>
+</svg>

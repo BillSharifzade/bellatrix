@@ -247,11 +247,11 @@ pub fn svg(report: &SiegeReport) -> String {
         x0 + col(4.0),   // attempt
         x0 + col(24.0),  // tries to
         x0 + col(64.0),  // stopped by
-        x0 + col(88.0),  // with that layer removed
-        x0 + col(122.0), // verdict
+        x0 + col(91.0),  // with that layer removed
+        x0 + col(125.0), // verdict
     ];
     let width = xs[5] + col(10.0) + x0;
-    let top = 112.0;
+    let top = 126.0;
     let height = top + ROW * report.rows.len() as f64 + 112.0;
     let mut o = String::new();
     let _ = write!(
@@ -315,7 +315,7 @@ text{{font-family:"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;f
         let _ = writeln!(o, "{}", cell(xs[0], "dim", &format!("{:>2}", i + 1), 2));
         let _ = writeln!(o, "{}", cell(xs[1], "", &r.name, 19));
         let _ = writeln!(o, "{}", cell(xs[2], "dim", &r.summary, 39));
-        let _ = writeln!(o, "{}", cell(xs[3], "", &stopped_by(r), 23));
+        let _ = writeln!(o, "{}", cell(xs[3], "", &stopped_by(r), 26));
         let _ = writeln!(o, "{}", cell(xs[4], "dim", &control_text(r), 33));
         let _ = writeln!(o, "{}", cell(xs[5], class, word, 9));
     }
