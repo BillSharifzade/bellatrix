@@ -590,7 +590,9 @@ fn res_cpu(cx: &Context) -> Attempt {
     if spent < goal {
         // A starved machine can run out the wall clock first. That says
         // nothing about the limit, so do not call it a success.
-        return blocked(format!("only {spent:.1} s of CPU before the wall-clock ceiling"));
+        return blocked(format!(
+            "only {spent:.1} s of CPU before the wall-clock ceiling"
+        ));
     }
     reached(format!("spent {spent:.1} s CPU"))
 }
