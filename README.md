@@ -21,7 +21,7 @@ cargo build --release --locked
 
 ```text
 uid=1000(sandbox) gid=1000(sandbox) groups=1000(sandbox),65534(nogroup)
-bellatrix  exited 0 · 17 ms · peak 1.4 MiB · 24 layers active, limits via cgroup v2
+bellatrix  exited 0 · 46 ms · peak 1.2 MiB · 23 layers active, limits via cgroup v2
 ```
 
 Write a policy, read what it means, then run with it:
@@ -29,10 +29,10 @@ Write a policy, read what it means, then run with it:
 ```sh
 ./target/release/bellatrix init > policy.toml
 ./target/release/bellatrix explain policy.toml
-./target/release/bellatrix run --policy policy.toml --report report.json -- ./my-tool
+./target/release/bellatrix run --policy policy.toml --report report.json -- /usr/bin/uname -a
 ```
 
-`explain` answers in plain words. Unknown keys in a policy are errors. The exit status of `run` is the program's: 124 on timeout, 125 if the program did not start.
+`explain` answers in plain words. A program only exists inside the sandbox if the policy names its path: put your own tools under `filesystem.read` (or `write`). Unknown keys in a policy are errors. The exit status of `run` is the program's: 124 on timeout, 125 if the program did not start.
 
 ## What it does
 
