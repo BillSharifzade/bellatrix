@@ -41,7 +41,7 @@ pub fn cgroup_available(test: &str) -> bool {
         Err(reason) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "\nSKIPPED {test}: no delegated cgroup ({reason})."
+                "\nSKIPPED {test}: no usable cgroup ({reason})."
             );
             false
         }
@@ -56,22 +56,45 @@ pub fn tool(name: &str) -> Option<String> {
         .find(|p| Path::new(p).exists())
 }
 
+/// A directory that is removed when it goes out of scope, also when the test
+/// fails.
+pub struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make(parent: &Path, name: &str) -> TempDir {
+    let d = parent.join(format!("bellatrix-it-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("create temp dir");
+    TempDir(d)
+}
+
 /// Like [`temp`], but always below `/tmp`, where the sandbox has a tmpfs of
 /// its own that a bind must be mounted on top of.
-pub fn temp_in_tmp(name: &str) -> PathBuf {
-    let d = PathBuf::from("/tmp").join(format!("bellatrix-it-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("create temp dir");
-    d
+pub fn temp_in_tmp(name: &str) -> TempDir {
+    make(Path::new("/tmp"), name)
 }
 
-pub fn temp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("bellatrix-it-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("create temp dir");
-    d
+pub fn temp(name: &str) -> TempDir {
+    make(&std::env::temp_dir(), name)
 }
-
 /// Runs `body` only if the sandbox is available.
 #[macro_export]
 macro_rules! sandboxed {

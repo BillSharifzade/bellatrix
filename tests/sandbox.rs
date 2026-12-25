@@ -353,7 +353,7 @@ fn cli_writes_a_json_report() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(v["outcome"], "exited");
-    assert!(v["layers"].as_array().unwrap().len() >= 24);
+    assert!(v["layers"].as_array().unwrap().len() >= 26);
     assert!(v["limit_backends"]["memory"].is_string());
 }
 
@@ -570,4 +570,267 @@ fn runs_started_at_the_same_time_all_start() {
     for h in handles {
         assert_eq!(h.join().unwrap().expect("a run did not start"), Some(0));
     }
+}
+
+fn text(out: &bellatrix::Outcome) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn setup_message(err: &Error) -> String {
+    match err {
+        Error::Setup(e) => format!("{}: {}", e.layer, e.message),
+        other => panic!("expected a setup failure, got {other}"),
+    }
+}
+
+#[test]
+fn a_read_only_file_in_a_writable_folder_is_not_touched() {
+    sandboxed!("a_read_only_file_in_a_writable_folder_is_not_touched");
+    let Some(sh) = tool("sh") else { return };
+    let dir = temp("trunc");
+    let w = dir.join("W");
+    std::fs::create_dir_all(&w).unwrap();
+    let config = w.join("config");
+    let content = "port = 8080\nkey = 1\n";
+    std::fs::write(&config, content).unwrap();
+    let before = std::fs::metadata(&config).unwrap();
+
+    let mut p = Policy::default();
+    p.filesystem.write.push(w.clone());
+    p.filesystem.read.push(config.clone());
+    let script = format!(
+        "cat {c}; (echo changed > {c}) 2>/dev/null && echo WROTE",
+        c = config.display()
+    );
+    let out = run_ok(p.clone(), &[&sh, "-c", &script]);
+    let got = text(&out);
+    assert!(got.contains("port = 8080"), "the program saw: {got:?}");
+    assert!(!got.contains("WROTE"), "{got}");
+    let after = std::fs::metadata(&config).unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), content);
+    assert_eq!(
+        (before.len(), before.modified().unwrap()),
+        (after.len(), after.modified().unwrap()),
+        "the file was rewritten"
+    );
+
+    // A start that fails after the mounts were made leaves it alone as well.
+    let err = sandbox(p).command(["/no/such/program"]).run().unwrap_err();
+    assert!(matches!(err, Error::Setup(_)), "{err}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), content);
+    assert_eq!(std::fs::metadata(&config).unwrap().len(), before.len());
+}
+
+#[test]
+fn a_target_missing_inside_a_host_folder_is_not_created() {
+    sandboxed!("a_target_missing_inside_a_host_folder_is_not_created");
+    let Some(t) = tool("true") else { return };
+    let dir = temp("nocreate");
+    let w = dir.join("W");
+    std::fs::create_dir_all(w.join("sub")).unwrap();
+    let mut p = Policy::default();
+    p.filesystem.write.push(w.clone());
+    p.filesystem.read.push(w.join("sub"));
+    let sub = w.join("sub");
+    let err = sandbox(p)
+        .command([t.as_str()])
+        .before_spawn(Box::new(move || std::fs::remove_dir(&sub).unwrap()))
+        .run()
+        .unwrap_err();
+    let msg = setup_message(&err);
+    assert!(msg.contains("would change the host"), "{msg}");
+    assert!(
+        !w.join("sub").exists(),
+        "the sandbox created a host directory"
+    );
+    assert_eq!(std::fs::read_dir(&w).unwrap().count(), 0);
+}
+
+#[test]
+fn a_read_only_path_keeps_its_access_when_nested_deeper() {
+    sandboxed!("a_read_only_path_keeps_its_access_when_nested_deeper");
+    let Some(sh) = tool("sh") else { return };
+    let dir = temp("nested");
+    let a = dir.join("A");
+    std::fs::create_dir_all(a.join("b/c")).unwrap();
+    let mut p = Policy::default();
+    p.filesystem.read = vec![a.clone(), a.join("b/c")];
+    p.filesystem.write = vec![a.join("b")];
+    let script = format!(
+        "echo x > {a}/b/c/f 2>/dev/null && echo C-WRITABLE; echo y > {a}/b/g && echo B-WRITABLE; echo z > {a}/top 2>/dev/null && echo A-WRITABLE",
+        a = a.display()
+    );
+    let got = text(&run_ok(p, &[&sh, "-c", &script]));
+    assert!(got.contains("B-WRITABLE"), "{got}");
+    assert!(!got.contains("C-WRITABLE"), "{got}");
+    assert!(!got.contains("A-WRITABLE"), "{got}");
+    assert!(
+        !a.join("b/c/f").exists(),
+        "the program wrote into the read-only path"
+    );
+    assert!(!a.join("top").exists());
+    assert_eq!(std::fs::read_to_string(a.join("b/g")).unwrap(), "y\n");
+}
+
+fn swap_script(w: &std::path::Path, mv: &str, mkdir: &str, sh: &str) -> Vec<String> {
+    let script = format!(
+        "{mv} {w}/x {w}/y && {mkdir} -p {w}/x/ro && echo hacked > {w}/x/ro/f && echo SWAPPED",
+        w = w.display()
+    );
+    vec![sh.into(), "-c".into(), script]
+}
+
+#[test]
+fn a_directory_above_a_read_only_bind_cannot_be_swapped_out() {
+    sandboxed!("a_directory_above_a_read_only_bind_cannot_be_swapped_out");
+    let (Some(sh), Some(mv), Some(mkdir)) = (tool("sh"), tool("mv"), tool("mkdir")) else {
+        return;
+    };
+    for pinned in [true, false] {
+        let dir = temp(if pinned {
+            "swap-pinned"
+        } else {
+            "swap-control"
+        });
+        let w = dir.join("W");
+        std::fs::create_dir_all(w.join("x/ro")).unwrap();
+        std::fs::write(w.join("x/ro/f"), "protected").unwrap();
+        let mut p = Policy::default();
+        p.filesystem.write.push(w.clone());
+        p.filesystem.read.push(w.join("x/ro"));
+        let argv = swap_script(&w, &mv, &mkdir, &sh);
+        let mut sb = sandbox(p).command(argv).capture_output();
+        if !pinned {
+            sb = sb.disable(Layer::BindPins);
+        }
+        let out = sb.run().unwrap();
+        let host = std::fs::read_to_string(w.join("x/ro/f")).unwrap_or_default();
+        if pinned {
+            assert!(!text(&out).contains("SWAPPED"), "{}", text(&out));
+            assert_eq!(host, "protected");
+            assert!(!w.join("y").exists());
+        } else {
+            // The control: without the pins the same program does swap it.
+            assert!(text(&out).contains("SWAPPED"), "{}", text(&out));
+            assert_eq!(host, "hacked\n");
+        }
+    }
+}
+
+#[test]
+fn a_link_planted_by_the_program_is_not_followed_by_the_next_policy() {
+    sandboxed!("a_link_planted_by_the_program_is_not_followed_by_the_next_policy");
+    let (Some(sh), Some(ln), Some(t)) = (tool("sh"), tool("ln"), tool("true")) else {
+        return;
+    };
+    let dir = temp("planted");
+    let (w, outside) = (dir.join("W"), dir.join("outside"));
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Run one: the program has W and replaces W/d by a link to a folder
+    // the policy never named.
+    let mut p = Policy::default();
+    p.filesystem.write.push(w.clone());
+    let script = format!("{ln} -s {} {}/d", outside.display(), w.display());
+    let out = run_ok(p, &[&sh, "-c", &script]);
+    assert_eq!(out.report.exit_code, Some(0));
+    assert!(
+        std::fs::symlink_metadata(w.join("d"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Run two names W/d as well. It is refused, and nothing is written outside.
+    let mut p = Policy::default();
+    p.filesystem.write = vec![w.clone(), w.join("d")];
+    let err = sandbox(p.clone())
+        .command([
+            sh.as_str(),
+            "-c",
+            &format!("echo x > {}/pwned", outside.display()),
+        ])
+        .run()
+        .unwrap_err();
+    let msg = setup_message(&err);
+    assert!(msg.starts_with("link_check"), "{msg}");
+    assert!(msg.contains("Name the target itself"), "{msg}");
+    assert!(!outside.join("pwned").exists());
+
+    // Reading through the link is refused too; naming the target is fine.
+    let mut q = Policy::default();
+    q.filesystem.write.push(w.clone());
+    q.filesystem.read.push(w.join("d"));
+    assert!(sandbox(q).command([t.as_str()]).run().is_err());
+    let mut ok = Policy::default();
+    ok.filesystem.write = vec![w.clone(), outside.clone()];
+    assert_eq!(run_ok(ok, &[&t]).report.exit_code, Some(0));
+
+    // The control: with the check off the same policy does open the hole.
+    let out = sandbox(p)
+        .disable(Layer::LinkCheck)
+        .command([
+            sh.as_str(),
+            "-c",
+            &format!("echo x > {}/pwned", outside.display()),
+        ])
+        .capture_output()
+        .run()
+        .unwrap();
+    assert_eq!(
+        out.report.exit_code,
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(outside.join("pwned").exists());
+}
+
+#[test]
+fn a_symlink_inside_a_read_only_bind_does_not_break_the_start() {
+    sandboxed!("a_symlink_inside_a_read_only_bind_does_not_break_the_start");
+    let Some(cat) = tool("cat") else { return };
+    let dir = temp("rolink");
+    let r = dir.join("R");
+    std::fs::create_dir_all(r.join("real")).unwrap();
+    std::fs::write(r.join("real/f"), "through the link").unwrap();
+    std::os::unix::fs::symlink("real", r.join("link")).unwrap();
+    let mut p = Policy::default();
+    p.filesystem.read = vec![r.clone(), r.join("link")];
+    let out = run_ok(p, &[&cat, &format!("{}/link/f", r.display())]);
+    assert_eq!(text(&out), "through the link");
+}
+
+#[test]
+fn the_sandboxs_proc_and_dev_cannot_be_replaced_by_the_hosts() {
+    sandboxed!("the_sandboxs_proc_and_dev_cannot_be_replaced_by_the_hosts");
+    let Some(t) = tool("true") else { return };
+    for path in ["/proc", "/proc/self", "/dev", "/dev/shm", "/dev/null"] {
+        for write in [false, true] {
+            let mut p = Policy::default();
+            if write {
+                p.filesystem.write.push(path.into());
+            } else {
+                p.filesystem.read.push(path.into());
+            }
+            let err = sandbox(p).command([t.as_str()]).run().unwrap_err();
+            let msg = setup_message(&err);
+            assert!(msg.contains("cannot be bound"), "{path}: {msg}");
+        }
+    }
+}
+
+#[test]
+fn explain_warns_about_sys_and_refuses_proc() {
+    let dir = temp("explain-sys");
+    let file = dir.join("p.toml");
+    std::fs::write(&file, "[filesystem]\nread = [\"/sys\"]\n").unwrap();
+    let out = cli(&["explain", file.to_str().unwrap()]);
+    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(got.contains("/sys, which describes the host"), "{got}");
+    std::fs::write(&file, "[filesystem]\nread = [\"/proc\"]\n").unwrap();
+    let out = cli(&["explain", file.to_str().unwrap()]);
+    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(got.contains("cannot be bound"), "{got}");
 }
