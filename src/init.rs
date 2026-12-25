@@ -260,6 +260,17 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
         rooted,
         "openat2 NO_SYMLINKS + inode check",
     );
+    ctx.layer(
+        Layer::LinkCheck,
+        rooted,
+        "no policy path passes through a symlink inside a writable path",
+    );
+    let pins = cfg.layout.binds.iter().filter(|b| b.pin).count();
+    ctx.layer(
+        Layer::BindPins,
+        rooted,
+        format!("{pins} directories pinned"),
+    );
     ctx.layer(Layer::ProcSubset, rooted, "");
 
     nix::sys::prctl::set_no_new_privs().map_err(SetupError::from(Layer::NoNewPrivs))?;

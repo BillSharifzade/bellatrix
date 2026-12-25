@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,10 @@ pub struct Bind {
     pub is_dir: bool,
     /// Whether the sandbox may write to it.
     pub writable: bool,
+    /// A directory the policy did not name, mounted only so that it cannot be
+    /// renamed (it lies between a writable bind and a read-only one).
+    #[serde(default)]
+    pub pin: bool,
 }
 
 /// A symlink to create in the sandbox because the policy named a path that is
@@ -74,8 +78,95 @@ pub fn system_paths() -> Vec<PathBuf> {
     .collect()
 }
 
+/// Refuses paths in the sandbox's own `/proc` and `/dev`: a bind there would
+/// put the host's directory over the sandbox's.
+fn refuse_virtual(path: &Path) -> Result<(), SetupError> {
+    for dir in ["/proc", "/dev"] {
+        if path.starts_with(dir) {
+            return Err(SetupError::new(
+                Layer::MountNs,
+                format!(
+                    "{}: {dir} is provided by the sandbox and cannot be bound; a bind there would replace it with the host's",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `path` like `fs::canonicalize`, but refuses to pass through a
+/// symlink that lies inside one of `write_roots`: a program with write access
+/// there could have put it in place.
+fn resolve_checked(path: &Path, write_roots: &[PathBuf]) -> Result<PathBuf, SetupError> {
+    let fail =
+        |msg: String| SetupError::new(Layer::LinkCheck, format!("{}: {msg}", path.display()));
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let push_components = |pending: &mut Vec<std::ffi::OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::Normal(n) => pending.push(n.to_os_string()),
+                Component::ParentDir => pending.push("..".into()),
+                _ => {}
+            }
+        }
+    };
+    push_components(&mut pending, path);
+    let mut cur = PathBuf::from("/");
+    let mut links = 0u32;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            cur.pop();
+            continue;
+        }
+        let next = cur.join(&name);
+        let meta = fs::symlink_metadata(&next).map_err(|e| fail(e.to_string()))?;
+        if !meta.file_type().is_symlink() {
+            cur = next;
+            continue;
+        }
+        links += 1;
+        if links > 40 {
+            return Err(fail("too many levels of symbolic links".into()));
+        }
+        let target = fs::read_link(&next).map_err(|e| fail(e.to_string()))?;
+        if let Some(root) = write_roots
+            .iter()
+            .find(|r| next.starts_with(r) && next != **r)
+        {
+            let real = fs::canonicalize(path).map_or_else(
+                |_| target.display().to_string(),
+                |p| p.display().to_string(),
+            );
+            return Err(fail(format!(
+                "passes through the symlink {}, which lies inside the writable path {}. A program with write access could have put it there. Name the target itself ({real}) in the policy",
+                next.display(),
+                root.display()
+            )));
+        }
+        if target.is_absolute() {
+            cur = PathBuf::from("/");
+        }
+        push_components(&mut pending, &target);
+    }
+    Ok(cur)
+}
+
+/// The nearest directory among `binds` that strictly contains `path`.
+fn nearest_dir<'a>(binds: &'a [Bind], path: &Path) -> Option<&'a Bind> {
+    binds
+        .iter()
+        .filter(|a| a.is_dir && a.path != path && path.starts_with(&a.path))
+        .max_by_key(|a| a.path.components().count())
+}
+
 /// Resolves the policy's paths on the host.
 pub fn plan(policy: &Policy) -> Result<Layout, SetupError> {
+    plan_with(policy, &BTreeSet::new())
+}
+
+/// Like [`plan`], with the layers a control experiment has switched off.
+pub fn plan_with(policy: &Policy, disabled: &BTreeSet<Layer>) -> Result<Layout, SetupError> {
     let fs_policy = &policy.filesystem;
     let mut wanted: Vec<(PathBuf, bool)> = Vec::new();
     if fs_policy.system {
@@ -84,11 +175,28 @@ pub fn plan(policy: &Policy) -> Result<Layout, SetupError> {
     wanted.extend(fs_policy.read.iter().map(|p| (p.clone(), false)));
     wanted.extend(fs_policy.write.iter().map(|p| (p.clone(), true)));
 
+    // Where the program can write, it can also plant symlinks.
+    let write_roots: Vec<PathBuf> = if disabled.contains(&Layer::LinkCheck) {
+        Vec::new()
+    } else {
+        fs_policy
+            .write
+            .iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect()
+    };
+
     let mut binds: Vec<Bind> = Vec::new();
     let mut aliases: Vec<Alias> = Vec::new();
     for (path, writable) in wanted {
-        let canon = fs::canonicalize(&path)
-            .map_err(|e| SetupError::new(Layer::MountNs, format!("{}: {e}", path.display())))?;
+        refuse_virtual(&path)?;
+        let canon = if write_roots.is_empty() {
+            fs::canonicalize(&path)
+                .map_err(|e| SetupError::new(Layer::MountNs, format!("{}: {e}", path.display())))?
+        } else {
+            resolve_checked(&path, &write_roots)?
+        };
+        refuse_virtual(&canon)?;
         let meta = fs::metadata(&canon)
             .map_err(|e| SetupError::new(Layer::MountNs, format!("{}: {e}", canon.display())))?;
         if canon != path {
@@ -107,20 +215,58 @@ pub fn plan(policy: &Policy) -> Result<Layout, SetupError> {
             ino: meta.ino(),
             is_dir: meta.is_dir(),
             writable,
+            pin: false,
         });
     }
-    // A path inside a directory that is already mounted with the same access
-    // needs no mount of its own.
-    let snapshot = binds.clone();
-    binds.retain(|b| {
-        !snapshot.iter().any(|p| {
-            p.path != b.path && p.is_dir && b.path.starts_with(&p.path) && p.writable == b.writable
-        })
-    });
+    // A path whose nearest enclosing bind has the same access needs no mount
+    // of its own. Only the nearest one counts: a read-only path inside a
+    // writable one inside a read-only one is still read-only.
+    let all = binds.clone();
+    binds.retain(|b| nearest_dir(&all, &b.path).is_none_or(|a| a.writable != b.writable));
+    if !disabled.contains(&Layer::BindPins) {
+        add_pins(&mut binds)?;
+    }
     binds.sort_by_key(|b| b.path.components().count());
+    // A symlink below another symlink is reached through it.
     aliases.sort_by(|a, b| a.link.cmp(&b.link));
     aliases.dedup();
+    let links: Vec<PathBuf> = aliases.iter().map(|a| a.link.clone()).collect();
+    aliases.retain(|a| !links.iter().any(|l| *l != a.link && a.link.starts_with(l)));
     Ok(Layout { binds, aliases })
+}
+
+/// Makes every directory between a writable bind and a read-only bind inside
+/// it a mount point of its own. Without that, the program could rename such a
+/// directory and build a new one in its place, and the read-only path would
+/// then lead into a directory the program controls, on the host's disk.
+fn add_pins(binds: &mut Vec<Bind>) -> Result<(), SetupError> {
+    let kept = binds.clone();
+    for b in &kept {
+        let Some(outer) = nearest_dir(&kept, &b.path) else {
+            continue;
+        };
+        if !outer.writable || b.writable {
+            continue;
+        }
+        let mut dir = b.path.parent();
+        while let Some(d) = dir.filter(|d| *d != outer.path) {
+            if !binds.iter().any(|x| x.path == d) {
+                let meta = fs::metadata(d).map_err(|e| {
+                    SetupError::new(Layer::BindPins, format!("{}: {e}", d.display()))
+                })?;
+                binds.push(Bind {
+                    path: d.to_path_buf(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    is_dir: true,
+                    writable: true,
+                    pin: true,
+                });
+            }
+            dir = d.parent();
+        }
+    }
+    Ok(())
 }
 
 /// The Landlock rules that match a layout. `rooted` is false when the mount
@@ -132,6 +278,7 @@ pub fn landlock_rules(layout: &Layout, policy: &Policy, rooted: bool) -> Vec<Rul
     let mut rules: Vec<Rule> = layout
         .binds
         .iter()
+        .filter(|b| !b.pin)
         .map(|b| Rule {
             path: b.path.clone(),
             grant: if b.writable {
@@ -263,6 +410,158 @@ fn tmpfs(target: &Path, flags: MsFlags, opts: &str, layer: Layer) -> Result<(), 
         .map_err(|e| SetupError::new(layer, format!("tmpfs at {}: {e}", target.display())))
 }
 
+/// The new root, addressed by descriptor.
+struct Targets {
+    root: OwnedFd,
+    /// Directories already mounted from the host. Below them the sandbox may
+    /// not create anything.
+    host: Vec<PathBuf>,
+}
+
+impl Targets {
+    fn new(root: &Path) -> Result<Targets, SetupError> {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)
+            .map_err(io_err(Layer::MountNs))?;
+        Ok(Targets {
+            root: f.into(),
+            host: Vec::new(),
+        })
+    }
+
+    fn in_host(&self, dir: &Path) -> Option<&Path> {
+        self.host
+            .iter()
+            .map(PathBuf::as_path)
+            .find(|m| dir.starts_with(m))
+    }
+
+    fn missing(path: &Path, mount: &Path) -> SetupError {
+        SetupError::new(
+            Layer::MountNs,
+            format!(
+                "{} does not exist inside {}, which comes from the host. Creating it would change the host, so the start is refused",
+                path.display(),
+                mount.display()
+            ),
+        )
+    }
+
+    /// Opens the directory `dir` in the new root, creating the parts that are
+    /// missing on the sandbox's own tmpfs.
+    fn open_dir(&self, dir: &Path) -> Result<OwnedFd, SetupError> {
+        let layer = Layer::MountNs;
+        let mut cur = self.root.try_clone().map_err(io_err(layer))?;
+        let mut at = PathBuf::from("/");
+        for c in dir.components() {
+            let Component::Normal(name) = c else { continue };
+            let flags = libc::O_PATH | libc::O_DIRECTORY;
+            let next = match sys::open_in(cur.as_fd(), name, flags, 0) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(m) = self.in_host(&at) {
+                        return Err(Self::missing(&at.join(name), m));
+                    }
+                    sys::mkdir_in(cur.as_fd(), name, 0o755).map_err(|e| {
+                        SetupError::new(layer, format!("{}: {e}", at.join(name).display()))
+                    })?;
+                    sys::open_in(cur.as_fd(), name, flags, 0).map_err(io_err(layer))?
+                }
+                Err(e) => {
+                    return Err(SetupError::new(
+                        layer,
+                        format!("{}: {e}", at.join(name).display()),
+                    ));
+                }
+            };
+            cur = next;
+            at.push(name);
+        }
+        Ok(cur)
+    }
+
+    /// Returns a descriptor for the mount point of `path`, creating it on the
+    /// sandbox's tmpfs if it is not there. An existing target is never opened
+    /// for writing.
+    fn bind_target(&self, path: &Path, is_dir: bool) -> Result<OwnedFd, SetupError> {
+        let layer = Layer::MountNs;
+        let err = |e: std::io::Error| SetupError::new(layer, format!("{}: {e}", path.display()));
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(SetupError::new(
+                layer,
+                format!("{}: no parent", path.display()),
+            ));
+        };
+        let dir = self.open_dir(parent)?;
+        match sys::open_in(dir.as_fd(), name, libc::O_PATH, 0) {
+            Ok(fd) => {
+                let kind = fs::File::from(fd.try_clone().map_err(err)?)
+                    .metadata()
+                    .map_err(err)?
+                    .file_type();
+                if kind.is_dir() != is_dir || kind.is_symlink() {
+                    return Err(SetupError::new(
+                        layer,
+                        format!(
+                            "{}: the mount point is not a {}",
+                            path.display(),
+                            if is_dir { "directory" } else { "file" }
+                        ),
+                    ));
+                }
+                Ok(fd)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(m) = self.in_host(parent) {
+                    return Err(Self::missing(path, m));
+                }
+                if is_dir {
+                    sys::mkdir_in(dir.as_fd(), name, 0o755).map_err(err)?;
+                } else {
+                    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
+                    sys::open_in(dir.as_fd(), name, flags, 0o600).map_err(err)?;
+                }
+                sys::open_in(dir.as_fd(), name, libc::O_PATH, 0).map_err(err)
+            }
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    /// Makes the symlink `link` -> `target` on the sandbox's tmpfs. A link
+    /// that is already there because it lives in a host bind stays as it is.
+    fn alias(&self, link: &Path, target: &Path) -> Result<(), SetupError> {
+        let layer = Layer::MountNs;
+        let err = |e: std::io::Error| SetupError::new(layer, format!("{}: {e}", link.display()));
+        let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+            return Err(SetupError::new(
+                layer,
+                format!("{}: no parent", link.display()),
+            ));
+        };
+        let dir = self.open_dir(parent)?;
+        let host = self.in_host(parent);
+        match sys::readlink_in(dir.as_fd(), name) {
+            Ok(existing) if host.is_some() || existing == target => Ok(()),
+            Ok(existing) => Err(SetupError::new(
+                layer,
+                format!(
+                    "{} already points to {}, not {}",
+                    link.display(),
+                    existing.display(),
+                    target.display()
+                ),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match host {
+                Some(m) => Err(Self::missing(link, m)),
+                None => sys::symlink_in(target, dir.as_fd(), name).map_err(err),
+            },
+            Err(e) => Err(err(e)),
+        }
+    }
+}
+
 /// Builds the root and pivots into it. Must run in a fresh mount namespace
 /// with `CAP_SYS_ADMIN` over it.
 pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
@@ -379,15 +678,13 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
         }
     }
 
+    // Targets are found and made through a descriptor of the new root, one
+    // component at a time, never following a link. Below a host bind nothing
+    // is created: that would change the host's files.
+    let mut targets = Targets::new(root)?;
     let base = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV;
     for bind in &input.layout.binds {
-        let target = rooted(&bind.path);
-        mkparents(&target, Layer::MountNs)?;
-        if bind.is_dir {
-            fs::create_dir_all(&target).map_err(io_err(Layer::MountNs))?;
-        } else {
-            fs::write(&target, b"").map_err(io_err(Layer::MountNs))?;
-        }
+        let target = targets.bind_target(&bind.path, bind.is_dir)?;
         let mut attrs = base;
         if !bind.writable && !off(Layer::RoMounts) {
             attrs |= sys::MOUNT_ATTR_RDONLY;
@@ -396,12 +693,18 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
             attrs |= sys::MOUNT_ATTR_NOEXEC;
         }
         let src = open_source(bind, !off(Layer::BindCheck))?;
-        attach(&src, &target, attrs, Layer::MountNs)?;
+        let layer = Layer::MountNs;
+        let tree = sys::open_tree_clone(src.as_fd()).map_err(io_err(layer))?;
+        sys::mount_setattr_recursive(tree.as_fd(), attrs).map_err(io_err(layer))?;
+        sys::move_mount_to_fd(tree.as_fd(), target.as_fd()).map_err(|e| {
+            SetupError::new(layer, format!("mount at {}: {e}", bind.path.display()))
+        })?;
+        if bind.is_dir {
+            targets.host.push(bind.path.clone());
+        }
     }
     for alias in &input.layout.aliases {
-        let link = rooted(&alias.link);
-        mkparents(&link, Layer::MountNs)?;
-        symlink(&alias.target, &link).map_err(io_err(Layer::MountNs))?;
+        targets.alias(&alias.link, &alias.target)?;
     }
 
     nix::unistd::chdir(root).map_err(nix_err(Layer::MountNs))?;
@@ -431,12 +734,10 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn temp(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("bellatrix-rootfs-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    use crate::testutil::TempDir;
+
+    fn temp(name: &str) -> TempDir {
+        TempDir::new(&format!("rootfs-{name}"))
     }
 
     fn policy_with(read: &[&Path], write: &[&Path]) -> Policy {
@@ -475,6 +776,241 @@ mod tests {
             fs::canonicalize(d.join("real")).unwrap()
         );
         assert_eq!(layout.aliases[0].link, d.join("link"));
+    }
+
+    fn dirs(base: &Path, rel: &[&str]) {
+        for r in rel {
+            fs::create_dir_all(base.join(r)).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_nearest_enclosing_bind_counts() {
+        // read A, write A/b, read A/b/c: the last one is read-only inside a
+        // writable directory and must keep its own mount.
+        let d = temp("nearest");
+        dirs(&d, &["A/b/c"]);
+        let layout = plan(&policy_with(
+            &[&d.join("A"), &d.join("A/b/c")],
+            &[&d.join("A/b")],
+        ))
+        .unwrap();
+        let access: Vec<_> = layout
+            .binds
+            .iter()
+            .map(|b| (b.path.clone(), b.writable))
+            .collect();
+        assert_eq!(
+            access,
+            vec![
+                (d.join("A"), false),
+                (d.join("A/b"), true),
+                (d.join("A/b/c"), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn directories_above_a_read_only_bind_in_a_writable_one_are_pinned() {
+        let d = temp("pins");
+        dirs(&d, &["W/x/y/ro", "W/other"]);
+        fs::write(d.join("W/config"), "c").unwrap();
+        let layout = plan(&policy_with(
+            &[&d.join("W/x/y/ro"), &d.join("W/config")],
+            &[&d.join("W")],
+        ))
+        .unwrap();
+        let pins: Vec<_> = layout
+            .binds
+            .iter()
+            .filter(|b| b.pin)
+            .map(|b| b.path.clone())
+            .collect();
+        assert_eq!(pins, vec![d.join("W/x"), d.join("W/x/y")]);
+        assert!(
+            layout
+                .binds
+                .iter()
+                .filter(|b| b.pin)
+                .all(|b| b.writable && b.is_dir)
+        );
+        // A file directly inside W needs no pin; pins get no Landlock rule.
+        assert_eq!(layout.binds.len(), 5);
+        let rules = landlock_rules(&layout, &Policy::default(), true);
+        assert!(!rules.iter().any(|r| r.path == d.join("W/x")));
+        // Without the layer there are none.
+        let off = BTreeSet::from([Layer::BindPins]);
+        let plain = plan_with(&policy_with(&[&d.join("W/x/y/ro")], &[&d.join("W")]), &off).unwrap();
+        assert!(plain.binds.iter().all(|b| !b.pin));
+    }
+
+    #[test]
+    fn nothing_is_pinned_when_the_outer_bind_is_read_only() {
+        let d = temp("nopin");
+        dirs(&d, &["R/x/w"]);
+        let layout = plan(&policy_with(&[&d.join("R")], &[&d.join("R/x/w")])).unwrap();
+        assert!(layout.binds.iter().all(|b| !b.pin));
+    }
+
+    #[test]
+    fn proc_and_dev_cannot_be_bound() {
+        for path in [
+            "/proc",
+            "/proc/self",
+            "/proc/cpuinfo",
+            "/dev",
+            "/dev/shm",
+            "/dev/null",
+        ] {
+            for write in [false, true] {
+                let p = Path::new(path);
+                let policy = if write {
+                    policy_with(&[], &[p])
+                } else {
+                    policy_with(&[p], &[])
+                };
+                let err = plan(&policy).unwrap_err();
+                assert!(err.message.contains("cannot be bound"), "{path}: {err}");
+            }
+        }
+        // A link into /proc is refused by where it ends up.
+        let d = temp("virtual");
+        symlink("/proc/self", d.join("me")).unwrap();
+        let err = plan(&policy_with(&[&d.join("me")], &[])).unwrap_err();
+        assert!(err.message.contains("cannot be bound"), "{err}");
+    }
+
+    #[test]
+    fn a_symlink_inside_a_writable_path_is_refused() {
+        let d = temp("planted");
+        dirs(&d, &["W", "outside"]);
+        symlink(d.join("outside"), d.join("W/d")).unwrap();
+        // The scenario of the report: write W and W/d.
+        let err = plan(&policy_with(&[], &[&d.join("W"), &d.join("W/d")])).unwrap_err();
+        assert_eq!(err.layer, "link_check");
+        assert!(err.message.contains("Name the target itself"), "{err}");
+        assert!(
+            err.message
+                .contains(&d.join("outside").display().to_string()),
+            "{err}"
+        );
+        // Reading through it is refused as well, also below the link.
+        fs::write(d.join("outside/f"), "x").unwrap();
+        assert!(plan(&policy_with(&[&d.join("W/d/f")], &[&d.join("W")])).is_err());
+        // A relative link and a chain of links are followed and checked.
+        symlink("d", d.join("W/chain")).unwrap();
+        assert!(plan(&policy_with(&[&d.join("W/chain")], &[&d.join("W")])).is_err());
+        // Naming the target is fine, and so is a link outside any writable path.
+        assert!(plan(&policy_with(&[], &[&d.join("W"), &d.join("outside")])).is_ok());
+        symlink(d.join("outside"), d.join("elsewhere")).unwrap();
+        assert!(plan(&policy_with(&[&d.join("elsewhere")], &[&d.join("W")])).is_ok());
+        // The control switches the check off.
+        let off = BTreeSet::from([Layer::LinkCheck]);
+        let layout = plan_with(&policy_with(&[], &[&d.join("W"), &d.join("W/d")]), &off).unwrap();
+        assert!(layout.binds.iter().any(|b| b.path == d.join("outside")));
+    }
+
+    #[test]
+    fn a_writable_path_that_is_itself_a_link_is_allowed() {
+        let d = temp("rootlink");
+        dirs(&d, &["real/sub"]);
+        symlink(d.join("real"), d.join("W")).unwrap();
+        let layout = plan(&policy_with(&[], &[&d.join("W"), &d.join("W/sub")])).unwrap();
+        assert_eq!(layout.binds.len(), 1);
+        assert_eq!(layout.binds[0].path, d.join("real"));
+    }
+
+    #[test]
+    fn resolve_checked_agrees_with_canonicalize() {
+        let d = temp("resolve");
+        dirs(&d, &["a/b", "c"]);
+        symlink("b", d.join("a/rel")).unwrap();
+        symlink("../c", d.join("a/up")).unwrap();
+        symlink(d.join("a/rel"), d.join("abs")).unwrap();
+        let root = [d.join("nowhere")];
+        for p in ["a/b", "a/rel", "a/up", "abs", "abs/../up", "a/rel/../up"] {
+            let path = d.join(p);
+            assert_eq!(
+                resolve_checked(&path, &root).unwrap(),
+                fs::canonicalize(&path).unwrap(),
+                "{p}"
+            );
+        }
+        symlink("loop2", d.join("loop1")).unwrap();
+        symlink("loop1", d.join("loop2")).unwrap();
+        assert!(resolve_checked(&d.join("loop1"), &root).is_err());
+    }
+
+    #[test]
+    fn aliases_below_another_alias_are_not_repeated() {
+        let d = temp("aliases");
+        dirs(&d, &["real/x"]);
+        symlink(d.join("real"), d.join("l")).unwrap();
+        let layout = plan(&policy_with(&[&d.join("l"), &d.join("l/x")], &[])).unwrap();
+        assert_eq!(layout.aliases.len(), 1);
+        assert_eq!(layout.aliases[0].link, d.join("l"));
+    }
+
+    mod access {
+        use super::*;
+        use proptest::prelude::*;
+
+        const TREE: [&str; 15] = [
+            "a", "a/b", "a/b/c", "a/b/d", "a/e", "a/e/i", "f", "f/g", "f/g/h", "f/g/j", "f/k", "m",
+            "m/n", "m/n/o", "m/p",
+        ];
+
+        fn longest<'a>(entries: impl Iterator<Item = (&'a Path, bool)>, of: &Path) -> Option<bool> {
+            entries
+                .filter(|(p, _)| of.starts_with(p))
+                .max_by_key(|(p, _)| p.components().count())
+                .map(|(_, w)| w)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(40))]
+
+            /// Whatever is nested in whatever, a path gets the access of the
+            /// longest policy entry that contains it.
+            #[test]
+            fn effective_access_is_that_of_the_longest_entry(
+                modes in proptest::collection::vec(0u8..3, TREE.len())
+            ) {
+                let d = temp("prop");
+                dirs(&d, &TREE);
+                let base = fs::canonicalize(&*d).unwrap();
+                let mut read = Vec::new();
+                let mut write = Vec::new();
+                let mut entries = Vec::new();
+                for (rel, m) in TREE.iter().zip(&modes) {
+                    let p = base.join(rel);
+                    match m {
+                        1 => { read.push(p.clone()); entries.push((p, false)); }
+                        2 => { write.push(p.clone()); entries.push((p, true)); }
+                        _ => {}
+                    }
+                }
+                let mut policy = Policy::default();
+                policy.filesystem.system = false;
+                policy.filesystem.read = read;
+                policy.filesystem.write = write;
+                let layout = plan(&policy).unwrap();
+                for rel in TREE {
+                    let p = base.join(rel);
+                    let want = longest(entries.iter().map(|(p, w)| (p.as_path(), *w)), &p);
+                    let got = longest(layout.binds.iter().map(|b| (b.path.as_path(), b.writable)), &p);
+                    prop_assert_eq!(got, want, "{}", rel);
+                }
+                // A pin never grants more than the writable bind around it.
+                for pin in layout.binds.iter().filter(|b| b.pin) {
+                    let outer = longest(
+                        layout.binds.iter().filter(|b| !b.pin).map(|b| (b.path.as_path(), b.writable)),
+                        &pin.path,
+                    );
+                    prop_assert_eq!(outer, Some(true));
+                }
+            }
+        }
     }
 
     #[test]
@@ -557,6 +1093,7 @@ mod tests {
             ino: real.ino(),
             is_dir: true,
             writable: false,
+            pin: false,
         };
 
         let stop = Arc::new(AtomicBool::new(false));

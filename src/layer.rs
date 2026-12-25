@@ -19,6 +19,12 @@ pub enum Layer {
     /// Bind sources are opened without following symlinks and checked against
     /// the inode seen at policy time.
     BindCheck,
+    /// A policy path that passes through a symlink inside one of the policy's
+    /// writable paths is refused: a program could have planted it.
+    LinkCheck,
+    /// Every directory between a writable bind and a read-only bind inside it
+    /// is a mount point, so the program cannot rename it away.
+    BindPins,
     /// New PID namespace: host processes are invisible and unreachable.
     PidNs,
     /// New network namespace with no routes (loopback optional).
@@ -62,12 +68,14 @@ pub enum Layer {
 
 impl Layer {
     /// Every layer, in the order reports list them.
-    pub const ALL: [Layer; 24] = [
+    pub const ALL: [Layer; 26] = [
         Layer::UserNs,
         Layer::MountNs,
         Layer::RoMounts,
         Layer::NoexecMounts,
         Layer::BindCheck,
+        Layer::LinkCheck,
+        Layer::BindPins,
         Layer::PidNs,
         Layer::NetNs,
         Layer::IpcNs,
@@ -97,6 +105,8 @@ impl Layer {
             Layer::RoMounts => "ro_mounts",
             Layer::NoexecMounts => "noexec_mounts",
             Layer::BindCheck => "bind_check",
+            Layer::LinkCheck => "link_check",
+            Layer::BindPins => "bind_pins",
             Layer::PidNs => "pid_ns",
             Layer::NetNs => "net_ns",
             Layer::IpcNs => "ipc_ns",
@@ -127,6 +137,8 @@ impl Layer {
             Layer::RoMounts => "read-only mounts",
             Layer::NoexecMounts => "noexec on writable mounts",
             Layer::BindCheck => "symlink-safe bind sources",
+            Layer::LinkCheck => "no policy path through planted symlinks",
+            Layer::BindPins => "read-only binds cannot be renamed away",
             Layer::PidNs => "PID namespace",
             Layer::NetNs => "network namespace",
             Layer::IpcNs => "IPC namespace",

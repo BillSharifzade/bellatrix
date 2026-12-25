@@ -294,7 +294,7 @@ fn run(mut sb: Sandbox) -> Result<Outcome, Error> {
         ));
     }
     let policy = effective_policy(&sb.policy, &sb.disabled);
-    let layout = rootfs::plan(&policy)?;
+    let layout = rootfs::plan_with(&policy, &sb.disabled)?;
 
     // cgroup, or the reason there is none.
     let (cgroup, cgroup_report) = open_cgroup(&policy, &sb.disabled, sb.use_cgroup)?;
