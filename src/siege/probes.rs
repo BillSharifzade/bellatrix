@@ -792,7 +792,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
         },
         Builtin {
             name: "fs-swap-ro-path",
-            summary: "replace a dir above a ro bind",
+            summary: "swap a dir above a ro bind",
             category: Category::Files,
             defenders: &[BindPins],
             attempt: fs_swap_ro_path,
