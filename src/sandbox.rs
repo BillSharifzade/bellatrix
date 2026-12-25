@@ -147,7 +147,7 @@ impl Sandbox {
     }
 
     /// Chooses whether to try cgroup v2 for limits (default: yes). With `false`
-    /// the limits use rlimits, as they do on a host without a delegated
+    /// the limits use rlimits, as they do on a host without a usable
     /// cgroup.
     #[must_use]
     pub fn use_cgroup(mut self, yes: bool) -> Sandbox {

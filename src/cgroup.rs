@@ -1,9 +1,12 @@
-//! cgroup v2 limits, used when the user's cgroup subtree is delegated.
+//! cgroup v2 limits, used when the user may write to a cgroup that has the
+//! needed controllers.
 //!
 //! A sandbox needs a cgroup it may create and move processes into, with the
 //! `memory` and `pids` controllers enabled for children. Under systemd that
-//! is the user's `app.slice` or `user@UID.service`. When no such cgroup
-//! exists the caller falls back to rlimits and says so in the report.
+//! is usually a slice below the user's `user@UID.service`. The cgroup need not
+//! be a systemd-delegated one: any writable ancestor with both controllers
+//! works. When none exists the caller falls back to rlimits and says so in
+//! the report.
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,13 +18,16 @@ use std::time::Duration;
 
 const ROOT: &str = "/sys/fs/cgroup";
 static COUNTER: AtomicU32 = AtomicU32::new(0);
-/// Names of cgroups this process created and has not finished with.
+/// Names of cgroups this process created and has not finished with. The lock
+/// is held across the whole of `create`, so a concurrent sweep never sees a
+/// directory whose name is not yet recorded.
 static LIVE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn live(f: impl FnOnce(&mut HashSet<String>)) {
-    if let Ok(mut g) = LIVE.lock() {
-        f(g.get_or_insert_with(HashSet::new));
-    }
+fn live<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
+    let mut g = LIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(g.get_or_insert_with(HashSet::new))
 }
 
 /// Counters the kernel keeps about a cgroup.
@@ -67,10 +73,7 @@ pub fn find_parent() -> Result<PathBuf, String> {
             return Ok(dir);
         }
     }
-    Err(
-        "no delegated cgroup with memory and pids controllers (is the session managed by systemd?)"
-            .to_string(),
-    )
+    Err("no writable cgroup with the memory and pids controllers".to_string())
 }
 
 fn write(path: &Path, value: &str) -> io::Result<()> {
@@ -80,22 +83,25 @@ fn write(path: &Path, value: &str) -> io::Result<()> {
 impl Cgroup {
     /// Creates `bellatrix-<pid>-<n>` under `parent`.
     pub fn create(parent: &Path) -> io::Result<Cgroup> {
-        sweep(parent);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("bellatrix-{}-{n}", std::process::id());
         let path = parent.join(&name);
-        // Registered before the directory exists, so a concurrent sweep in this
-        // process never takes it for a leftover.
         live(|set| {
-            set.insert(name.clone());
-        });
-        if let Err(e) = fs::create_dir(&path) {
-            live(|set| {
-                set.remove(&name);
-            });
-            return Err(e);
-        }
-        Ok(Cgroup { path })
+            sweep(parent, set);
+            fs::create_dir(&path)?;
+            set.insert(name);
+            Ok(Cgroup { path })
+        })
+    }
+
+    /// Creates the directory `path` again. The helper uses this when the
+    /// directory the parent made has vanished, for example because a service
+    /// manager cleaned up a group it did not know.
+    pub fn recreate(path: &Path) -> io::Result<Cgroup> {
+        fs::create_dir(path)?;
+        Ok(Cgroup {
+            path: path.to_path_buf(),
+        })
     }
 
     /// The directory of this cgroup.
@@ -148,7 +154,7 @@ impl Cgroup {
 
     /// Removes the directory, killing everything in it first when `kill` is
     /// true. A cgroup that still has processes cannot be removed; it is left
-    /// for [`sweep`] to collect once they are gone.
+    /// for the sweep in [`Cgroup::create`] to collect once they are gone.
     pub fn remove(self, kill: bool) {
         if kill {
             self.kill_all();
@@ -162,23 +168,20 @@ impl Cgroup {
             }
         }
         if let Some(name) = self.path.file_name().and_then(|n| n.to_str()) {
-            live(|set| {
-                set.remove(name);
-            });
+            live(|set| set.remove(name));
         }
     }
 }
 
 /// Removes empty cgroups that earlier runs left behind: those whose owner
-/// process is gone, and this process's own that are no longer in use. A cgroup
-/// with processes in it cannot be removed, so nothing running is affected.
-pub fn sweep(parent: &Path) {
+/// process is gone, and this process's own that are no longer in use (`mine`
+/// holds the ones in use). A cgroup with processes in it cannot be removed, so
+/// nothing running is affected.
+fn sweep(parent: &Path, mine: &HashSet<String>) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     let me = std::process::id();
-    let mut mine: HashSet<String> = HashSet::new();
-    live(|set| mine.clone_from(set));
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(pid) = name

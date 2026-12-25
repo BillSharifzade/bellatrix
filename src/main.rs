@@ -207,8 +207,8 @@ fn doctor(json: bool) -> ExitCode {
         line(
             "cgroup v2",
             match &c.cgroup {
-                Ok(p) => format!("delegated at {}", p.display()),
-                Err(e) => format!("not delegated, limits will use rlimits ({e})"),
+                Ok(p) => format!("usable, limits go in {}", p.display()),
+                Err(e) => format!("no usable cgroup, limits will use rlimits ({e})"),
             },
         );
         println!();

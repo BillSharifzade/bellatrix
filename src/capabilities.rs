@@ -20,7 +20,7 @@ pub struct Capabilities {
     pub namespaces: Result<(), String>,
     /// Landlock ABI version, if the kernel has Landlock.
     pub landlock_abi: Option<u32>,
-    /// A delegated cgroup parent, or why there is none.
+    /// A writable cgroup with the memory and pids controllers, or why there is none.
     pub cgroup: Result<PathBuf, String>,
 }
 
