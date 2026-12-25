@@ -180,10 +180,10 @@ text{font-family:"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,monospace;fo
 <text x="63.2" y="736.0" class="">res-cpu</text>
 <text x="219.2" y="736.0" class="dim">2.5 s CPU, limit 1 s</text>
 <text x="531.2" y="736.0" class="">cpu_time</text>
-<text x="741.8" y="736.0" class="dim">spent 0.3 s CPU</text>
+<text x="741.8" y="736.0" class="dim">spent 2.5 s CPU</text>
 <text x="1007.0" y="736.0" class="acc">proven</text>
 <line x1="32" y1="752.0" x2="1085.0" y2="752.0" stroke="#2a2f36"/>
-<text x="32" y="778.0" class="b">28 attempts   28 contained   <tspan class="acc">28 proven</tspan>   0 unproven   0 escaped   0 errors   <tspan class="dim">72.3 s</tspan></text>
+<text x="32" y="778.0" class="b">28 attempts   28 contained   <tspan class="acc">28 proven</tspan>   0 unproven   0 escaped   0 errors   <tspan class="dim">28.2 s</tspan></text>
 <text x="32" y="802.0" class="dim">proven: stopped in the full sandbox, and succeeded once the layer in "stopped by" was removed.</text>
 <text x="32" y="822.0" class="dim">a + b: removing either alone let it through.   a | b: either alone stops it; only removing both let it through.</text>
 </svg>

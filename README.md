@@ -21,10 +21,10 @@ cargo build --release
 
 ```text
 uid=1000(sandbox) gid=1000(sandbox) groups=1000(sandbox),65534(nogroup)
-bellatrix  exited 0 · 757 ms · peak 1.2 MiB · 22 layers active, limits via cgroup v2
+bellatrix  exited 0 · 17 ms · peak 1.4 MiB · 22 layers active, limits via cgroup v2
 ```
 
-(The 757 ms is from a machine under heavy load. See [Measured results](#measured-results).)
+(The time depends heavily on machine load. The same command took 757 ms on another run here. See [Measured results](#measured-results).)
 
 Write a policy, read what it means, then run with it:
 
@@ -138,6 +138,8 @@ Read these numbers with care:
 
 - **The machine was busy.** The load average was about 25 on 16 threads, so the benchmark's 6 CPUs were shared with other jobs. Even a plain spawn of `true` took 34 ms at the median here, which shows how much waiting the load added. I did not get an idle-machine run, so I do not know how much of the +211 ms is bellatrix's own work and how much is waiting for a CPU. Run the script on an idle machine for figures you can rely on.
 - The CPU-heavy difference (-2.1%) is noise: the sandbox cannot make a loop faster. The syscall-heavy difference (+6.6%) may include the cost of the seccomp filter and the mount layout, but I did not measure that split, and at this load I cannot separate it from noise.
+- **The figures are not stable.** A second, smaller run of the same script (100 start-ups, 3 rounds, load average 31) gave a plain-spawn p50 of 5.6 ms and a sandboxed p50 of 53 ms. The CPU-heavy loop took 3503 ms plain and 3906 ms sandboxed there, against 728 ms and 713 ms above. That spread is the load, not the code. I could not get a quiet machine for a clean run.
+- The first run used a release build with `codegen-units = 1`. I later set it to 4 so the build needs less memory, and I could not re-run the full benchmark afterwards because the machine stayed busy. The second run above used the current profile.
 - The sandboxed start-up includes creating and removing a cgroup, a temporary root, six namespaces and the mounts. It starts a second process (the helper) from the same binary and forks twice more.
 - Run time is measured inside the program, so start-up is not counted. The syscall-heavy loop calls `getppid`, reads `/dev/zero` and opens `/dev/null`. In the sandbox each call also passes through the seccomp filter.
 - I compared bellatrix only with a plain spawn of the same program. I did not run other sandboxes, so I make no comparison with them.
