@@ -25,6 +25,7 @@ const MAKE_SYM: u64 = 1 << 12;
 const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEV: u64 = 1 << 15;
+const RESOLVE_UNIX: u64 = 1 << 16;
 
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
@@ -43,6 +44,9 @@ pub enum Grant {
     Device,
     /// List and read only; no execute.
     Look,
+    /// List directories only: names, not file contents. Rights below a
+    /// directory apply to everything under it.
+    List,
 }
 
 /// One path and what is allowed beneath it.
@@ -66,6 +70,12 @@ pub fn handled_fs(abi: u32) -> u64 {
     if abi >= 5 {
         m |= IOCTL_DEV;
     }
+    // Handled but never granted: connecting to a pathname Unix socket that a
+    // process outside the sandbox created is refused, even inside a granted
+    // directory.
+    if abi >= 9 {
+        m |= RESOLVE_UNIX;
+    }
     m
 }
 
@@ -74,6 +84,7 @@ fn access_for(grant: Grant, abi: u32, is_dir: bool) -> u64 {
     let mut a = match grant {
         Grant::Read => EXECUTE | READ_FILE | READ_DIR,
         Grant::Look => READ_FILE | READ_DIR,
+        Grant::List => READ_DIR,
         Grant::Write { exec } => {
             READ_FILE
                 | READ_DIR

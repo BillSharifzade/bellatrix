@@ -7,7 +7,7 @@ mod common;
 use std::process::{Command, Stdio};
 
 use bellatrix::{Error, Layer, LayerState, Policy, Sandbox};
-use common::{BIN, cgroup_available, temp, tool};
+use common::{BIN, cgroup_available, temp, temp_in_tmp, tool};
 
 fn sandbox(policy: Policy) -> Sandbox {
     Sandbox::new(policy).helper(BIN)
@@ -353,7 +353,7 @@ fn cli_writes_a_json_report() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(v["outcome"], "exited");
-    assert!(v["layers"].as_array().unwrap().len() >= 23);
+    assert!(v["layers"].as_array().unwrap().len() >= 24);
     assert!(v["limit_backends"]["memory"].is_string());
 }
 
@@ -431,4 +431,143 @@ fn explain_lists_only_what_is_refused() {
         .expect("a Refused line");
     assert!(!refused.contains("memfd_create"), "{refused}");
     assert!(refused.contains("ptrace"), "{refused}");
+}
+
+#[test]
+fn binds_below_tmp_stay_visible_and_keep_their_access() {
+    sandboxed!("binds_below_tmp_stay_visible_and_keep_their_access");
+    let Some(sh) = tool("sh") else { return };
+    let base = temp_in_tmp("tmpbinds");
+    let (ro, rw, bin) = (base.join("ro"), base.join("rw"), base.join("bin"));
+    for d in [&ro, &rw, &bin] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(ro.join("data"), "readable\n").unwrap();
+    let script = bin.join("hello.sh");
+    std::fs::write(&script, "#!/bin/sh\necho ran-from-a-bind\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let mut p = Policy::default();
+    p.filesystem.read = vec![ro.clone(), bin.clone()];
+    p.filesystem.write = vec![rw.clone()];
+    let program = format!(
+        "cat {ro}/data; {bin}/hello.sh; echo written > {rw}/out && cat {rw}/out; \
+         (echo x > {ro}/new) 2>/dev/null || echo ro-write-refused; \
+         printf '#!/bin/sh\\necho bad\\n' > {rw}/s.sh; chmod +x {rw}/s.sh; \
+         {rw}/s.sh 2>/dev/null || echo exec-in-writable-refused",
+        ro = ro.display(),
+        rw = rw.display(),
+        bin = bin.display(),
+    );
+    let out = run_ok(p, &[&sh, "-c", &program]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    for want in [
+        "readable",
+        "ran-from-a-bind",
+        "written",
+        "ro-write-refused",
+        "exec-in-writable-refused",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    assert!(!text.contains("bad"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(rw.join("out")).unwrap(),
+        "written\n"
+    );
+    assert!(!ro.join("new").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_bind_below_proc_does_not_start() {
+    sandboxed!("a_bind_below_proc_does_not_start");
+    let Some(t) = tool("true") else { return };
+    let mut p = Policy::default();
+    p.filesystem.read.push("/proc/cpuinfo".into());
+    let err = sandbox(p).command([t.as_str()]).run().unwrap_err();
+    assert!(matches!(err, Error::Setup(_)), "{err}");
+}
+
+#[test]
+fn the_root_can_be_listed() {
+    sandboxed!("the_root_can_be_listed");
+    let Some(ls) = tool("ls") else { return };
+    let out = run_ok(Policy::default(), &[&ls, "/"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.report.exit_code, Some(0), "{text}");
+    for name in ["usr", "tmp", "dev", "proc", "etc"] {
+        assert!(
+            text.lines().any(|l| l == name),
+            "{name} missing in:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn init_is_unreadable_even_with_landlock_off() {
+    sandboxed!("init_is_unreadable_even_with_landlock_off");
+    let Some(sh) = tool("sh") else { return };
+    let program = "cat /proc/1/environ >/dev/null 2>&1; echo environ=$?; \
+                   readlink /proc/1/exe >/dev/null 2>&1; echo exe=$?; \
+                   cat /proc/1/mem >/dev/null 2>&1; echo mem=$?";
+    let out = sandbox(Policy::default())
+        .disable(Layer::Landlock)
+        .command([sh.as_str(), "-c", program])
+        .capture_output()
+        .run()
+        .unwrap();
+    assert_eq!(
+        out.report.layer(Layer::Landlock).map(|l| l.state),
+        Some(LayerState::Disabled)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    for key in ["environ", "exe", "mem"] {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("{key}=")))
+            .unwrap_or_default();
+        assert!(
+            !line.is_empty() && line != format!("{key}=0"),
+            "{key}: {text}"
+        );
+    }
+}
+
+#[test]
+fn the_cgroup_path_is_hidden() {
+    sandboxed!("the_cgroup_path_is_hidden");
+    let Some(cat) = tool("cat") else { return };
+    let out = run_ok(Policy::default(), &[&cat, "/proc/self/cgroup"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0::/");
+    let open = sandbox(Policy::default())
+        .disable(Layer::CgroupNs)
+        .command([cat.as_str(), "/proc/self/cgroup"])
+        .capture_output()
+        .run()
+        .unwrap();
+    if open.report.cgroup.used {
+        let text = String::from_utf8_lossy(&open.stdout).into_owned();
+        assert!(text.contains("bellatrix-"), "{text}");
+    }
+}
+
+#[test]
+fn runs_started_at_the_same_time_all_start() {
+    sandboxed!("runs_started_at_the_same_time_all_start");
+    let Some(t) = tool("true") else { return };
+    let handles: Vec<_> = (0..12)
+        .map(|_| {
+            let t = t.clone();
+            std::thread::spawn(move || {
+                sandbox(Policy::default())
+                    .command([t.as_str()])
+                    .run()
+                    .map(|o| o.report.exit_code)
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap().expect("a run did not start"), Some(0));
+    }
 }

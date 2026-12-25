@@ -123,8 +123,11 @@ pub fn plan(policy: &Policy) -> Result<Layout, SetupError> {
     Ok(Layout { binds, aliases })
 }
 
-/// The Landlock rules that match a layout.
-pub fn landlock_rules(layout: &Layout, policy: &Policy) -> Vec<Rule> {
+/// The Landlock rules that match a layout. `rooted` is false when the mount
+/// namespace is off (a control): the paths are then the host's, so the rules
+/// for the sandbox's own `/tmp` and `/dev/shm`, and for listing `/`, are left
+/// out, because they would open the host's directories.
+pub fn landlock_rules(layout: &Layout, policy: &Policy, rooted: bool) -> Vec<Rule> {
     let exec = policy.filesystem.exec_writable;
     let mut rules: Vec<Rule> = layout
         .binds
@@ -138,14 +141,25 @@ pub fn landlock_rules(layout: &Layout, policy: &Policy) -> Vec<Rule> {
             },
         })
         .collect();
-    rules.push(Rule {
-        path: "/tmp".into(),
-        grant: Grant::Write { exec },
-    });
-    rules.push(Rule {
-        path: "/dev/shm".into(),
-        grant: Grant::Write { exec: false },
-    });
+    if rooted {
+        // Write access to the whole of `/tmp` includes any bind below it. A
+        // read-only bind there stays read-only because of its mount flags,
+        // but Landlock cannot say so a second time.
+        rules.push(Rule {
+            path: "/tmp".into(),
+            grant: Grant::Write { exec },
+        });
+        rules.push(Rule {
+            path: "/dev/shm".into(),
+            grant: Grant::Write { exec: false },
+        });
+        // The new root holds only what the policy mounted, so listing its
+        // directories shows nothing the program could not already name.
+        rules.push(Rule {
+            path: "/".into(),
+            grant: Grant::List,
+        });
+    }
     rules.push(Rule {
         path: "/dev".into(),
         grant: Grant::Look,
@@ -282,31 +296,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
         fs::write(&p, text).map_err(io_err(Layer::MountNs))?;
     }
 
-    let base = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV;
-    for bind in &input.layout.binds {
-        let target = rooted(&bind.path);
-        mkparents(&target, Layer::MountNs)?;
-        if bind.is_dir {
-            fs::create_dir_all(&target).map_err(io_err(Layer::MountNs))?;
-        } else {
-            fs::write(&target, b"").map_err(io_err(Layer::MountNs))?;
-        }
-        let mut attrs = base;
-        if !bind.writable && !off(Layer::RoMounts) {
-            attrs |= sys::MOUNT_ATTR_RDONLY;
-        }
-        if bind.writable && !exec_writable && !off(Layer::NoexecMounts) {
-            attrs |= sys::MOUNT_ATTR_NOEXEC;
-        }
-        let src = open_source(bind, !off(Layer::BindCheck))?;
-        attach(&src, &target, attrs, Layer::MountNs)?;
-    }
-    for alias in &input.layout.aliases {
-        let link = rooted(&alias.link);
-        mkparents(&link, Layer::MountNs)?;
-        symlink(&alias.target, &link).map_err(io_err(Layer::MountNs))?;
-    }
-
+    // The sandbox's own /tmp, /dev and /proc come first, so that a bind the
+    // policy places below them is mounted on top and stays visible.
     let mut tmp_flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV;
     if !exec_writable && !off(Layer::NoexecMounts) {
         tmp_flags |= MsFlags::MS_NOEXEC;
@@ -386,6 +377,31 @@ pub fn build(input: &BuildInput<'_>) -> Result<(), SetupError> {
                 Layer::ProcSubset,
             )?;
         }
+    }
+
+    let base = sys::MOUNT_ATTR_NOSUID | sys::MOUNT_ATTR_NODEV;
+    for bind in &input.layout.binds {
+        let target = rooted(&bind.path);
+        mkparents(&target, Layer::MountNs)?;
+        if bind.is_dir {
+            fs::create_dir_all(&target).map_err(io_err(Layer::MountNs))?;
+        } else {
+            fs::write(&target, b"").map_err(io_err(Layer::MountNs))?;
+        }
+        let mut attrs = base;
+        if !bind.writable && !off(Layer::RoMounts) {
+            attrs |= sys::MOUNT_ATTR_RDONLY;
+        }
+        if bind.writable && !exec_writable && !off(Layer::NoexecMounts) {
+            attrs |= sys::MOUNT_ATTR_NOEXEC;
+        }
+        let src = open_source(bind, !off(Layer::BindCheck))?;
+        attach(&src, &target, attrs, Layer::MountNs)?;
+    }
+    for alias in &input.layout.aliases {
+        let link = rooted(&alias.link);
+        mkparents(&link, Layer::MountNs)?;
+        symlink(&alias.target, &link).map_err(io_err(Layer::MountNs))?;
     }
 
     nix::unistd::chdir(root).map_err(nix_err(Layer::MountNs))?;
@@ -498,7 +514,7 @@ mod tests {
         fs::create_dir_all(d.join("w")).unwrap();
         let p = policy_with(&[], &[&d.join("w")]);
         let layout = plan(&p).unwrap();
-        let rules = landlock_rules(&layout, &p);
+        let rules = landlock_rules(&layout, &p, true);
         assert!(
             rules
                 .iter()
@@ -506,6 +522,18 @@ mod tests {
         );
         assert!(!rules.iter().any(|r| r.grant == Grant::Write { exec: true }));
     }
+
+    #[test]
+    fn host_root_rules_leave_out_tmp_and_the_root_listing() {
+        let p = Policy::default();
+        let layout = plan(&p).unwrap();
+        let has = |rules: &[Rule], path: &str| rules.iter().any(|r| r.path == Path::new(path));
+        let rooted = landlock_rules(&layout, &p, true);
+        assert!(has(&rooted, "/tmp") && has(&rooted, "/") && has(&rooted, "/dev/shm"));
+        let host = landlock_rules(&layout, &p, false);
+        assert!(!has(&host, "/tmp") && !has(&host, "/") && !has(&host, "/dev/shm"));
+    }
+
     /// One thread swaps the bind source between the real directory, a symlink
     /// to a decoy and a different directory while another opens it with the
     /// check on. Whatever the timing, a descriptor that comes back must be the

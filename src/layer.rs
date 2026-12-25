@@ -27,6 +27,9 @@ pub enum Layer {
     IpcNs,
     /// New UTS namespace: private host name.
     UtsNs,
+    /// New cgroup namespace: the program sees its cgroup as the root, not the
+    /// host's path.
+    CgroupNs,
     /// `/proc` is mounted with `subset=pid`.
     ProcSubset,
     /// Landlock rules restrict file access to the listed paths.
@@ -59,7 +62,7 @@ pub enum Layer {
 
 impl Layer {
     /// Every layer, in the order reports list them.
-    pub const ALL: [Layer; 23] = [
+    pub const ALL: [Layer; 24] = [
         Layer::UserNs,
         Layer::MountNs,
         Layer::RoMounts,
@@ -69,6 +72,7 @@ impl Layer {
         Layer::NetNs,
         Layer::IpcNs,
         Layer::UtsNs,
+        Layer::CgroupNs,
         Layer::ProcSubset,
         Layer::Landlock,
         Layer::Seccomp,
@@ -97,6 +101,7 @@ impl Layer {
             Layer::NetNs => "net_ns",
             Layer::IpcNs => "ipc_ns",
             Layer::UtsNs => "uts_ns",
+            Layer::CgroupNs => "cgroup_ns",
             Layer::ProcSubset => "proc_subset",
             Layer::Landlock => "landlock",
             Layer::Seccomp => "seccomp",
@@ -126,6 +131,7 @@ impl Layer {
             Layer::NetNs => "network namespace",
             Layer::IpcNs => "IPC namespace",
             Layer::UtsNs => "UTS namespace",
+            Layer::CgroupNs => "cgroup namespace",
             Layer::ProcSubset => "/proc limited to process entries",
             Layer::Landlock => "Landlock file rules",
             Layer::Seccomp => "seccomp allowlist",

@@ -125,8 +125,7 @@ fn helper() -> Result<i32, SetupError> {
     }
 
     if let Some(cg) = &ctx.cfg.cgroup {
-        fs::write(cg.join("cgroup.procs"), std::process::id().to_string())
-            .map_err(|e| SetupError::new("cgroup", format!("cannot join {}: {e}", cg.display())))?;
+        join_cgroup(cg, &ctx.cfg.policy.limits)?;
     }
 
     let mut flags = CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS;
@@ -138,6 +137,9 @@ fn helper() -> Result<i32, SetupError> {
     want(!ctx.off(Layer::PidNs), CloneFlags::CLONE_NEWPID);
     want(!ctx.off(Layer::IpcNs), CloneFlags::CLONE_NEWIPC);
     want(!ctx.off(Layer::UtsNs), CloneFlags::CLONE_NEWUTS);
+    // After joining the cgroup: the namespace's root is the cgroup the process
+    // is in when it is created.
+    want(!ctx.off(Layer::CgroupNs), CloneFlags::CLONE_NEWCGROUP);
     let own_net =
         ctx.cfg.policy.network.mode != crate::policy::NetMode::Host && !ctx.off(Layer::NetNs);
     want(own_net, CloneFlags::CLONE_NEWNET);
@@ -159,6 +161,7 @@ fn helper() -> Result<i32, SetupError> {
     ctx.layer(Layer::PidNs, LayerState::Active, "");
     ctx.layer(Layer::IpcNs, LayerState::Active, "");
     ctx.layer(Layer::UtsNs, LayerState::Active, "");
+    ctx.layer(Layer::CgroupNs, LayerState::Active, "");
     if ctx.cfg.policy.network.mode == crate::policy::NetMode::Host {
         ctx.layer(Layer::NetNs, LayerState::Off, "network = \"host\"");
     } else {
@@ -187,6 +190,29 @@ fn helper() -> Result<i32, SetupError> {
                 }
             }
         }
+    }
+}
+
+/// Joins the cgroup the parent made. If the directory has vanished since, makes
+/// it again with the same limits, so a limit is never silently dropped.
+fn join_cgroup(cg: &std::path::Path, limits: &crate::policy::Limits) -> Result<(), SetupError> {
+    let procs = cg.join("cgroup.procs");
+    let pid = std::process::id().to_string();
+    let fail =
+        |e: std::io::Error| SetupError::new("cgroup", format!("cannot join {}: {e}", cg.display()));
+    match fs::write(&procs, &pid) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let again = crate::cgroup::Cgroup::recreate(cg).map_err(&fail)?;
+            if let Some(m) = limits.memory {
+                again.set_memory(m.0).map_err(&fail)?;
+            }
+            if let Some(n) = limits.pids {
+                again.set_pids(n).map_err(&fail)?;
+            }
+            fs::write(&procs, &pid).map_err(&fail)
+        }
+        Err(e) => Err(fail(e)),
     }
 }
 
@@ -237,7 +263,15 @@ fn sandbox_init(ctx: &Ctx) -> Result<i32, SetupError> {
     ctx.layer(Layer::ProcSubset, rooted, "");
 
     nix::sys::prctl::set_no_new_privs().map_err(SetupError::from(Layer::NoNewPrivs))?;
-    ctx.layer(Layer::NoNewPrivs, LayerState::Active, "");
+    // Not dumpable: other processes of the sandbox cannot read /proc/1/environ,
+    // /proc/1/mem and the like, whatever Landlock allows. Everything C1 forks
+    // inherits the flag until it executes a new program.
+    nix::sys::prctl::set_dumpable(false).map_err(SetupError::from(Layer::NoNewPrivs))?;
+    ctx.layer(
+        Layer::NoNewPrivs,
+        LayerState::Active,
+        "init is not dumpable",
+    );
     if !ctx.off(Layer::Caps) {
         sys::drop_all_capabilities().map_err(SetupError::from(Layer::Caps))?;
     }
@@ -508,7 +542,7 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
 
     match sys::landlock_abi() {
         Some(abi) => {
-            let rules = rootfs::landlock_rules(&cfg.layout, p);
+            let rules = rootfs::landlock_rules(&cfg.layout, p, !ctx.off(Layer::MountNs));
             if ctx.off(Layer::Landlock) {
                 ctx.layer(Layer::Landlock, LayerState::Disabled, "");
             } else {
