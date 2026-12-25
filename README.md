@@ -203,8 +203,10 @@ If the code is hostile and the data it could reach is valuable, use a virtual ma
 cargo test
 ```
 
-- Unit tests cover the policy parser, the seccomp compiler (with a small BPF interpreter and a property test over every system call number), the Landlock rules, the root builder, the report and the renderer. The policy parser and the seccomp filter also have property tests.
-- Integration tests in `tests/` run the real binary and library: exit codes, the environment, timeouts that kill the whole tree, output limits, the memory limit in a cgroup, rlimit fallback, fail-closed starts, a swapped bind source, a stress test of the bind check, and the complete siege. The siege test requires that descriptor leaks, bind races, `/proc` exposure, signals to outside processes, children that outlive the timeout, and the x32 and 32-bit entries are each proven.
+There are 56 unit tests (7 of them property tests) and 23 integration tests (20 in `tests/sandbox.rs`, 3 in `tests/siege.rs`).
+
+- Unit tests cover the policy parser, the seccomp compiler (with a small BPF interpreter and a property test over every system call number), the Landlock rules, the root builder (including a threaded stress test that swaps a bind source while it is opened), the unsafe wrappers, the report and the renderer.
+- Integration tests in `tests/` run the real binary and library: exit codes, the environment, timeouts that kill the whole tree, output limits, the memory limit in a cgroup, rlimit fallback, fail-closed starts, a bind source swapped before the mount, and the complete siege. The siege test requires that descriptor leaks, bind races, `/proc` exposure, signals to outside processes, children that outlive the timeout, and the x32 and 32-bit entries are each proven.
 
 Some machines and CI runners restrict unprivileged user namespaces. When bellatrix cannot create one, the tests that need a sandbox **skip, and say so on standard error**:
 
