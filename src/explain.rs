@@ -76,18 +76,31 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
                 .filter(|b| b.is_dir)
                 .map(|b| b.path.clone())
                 .collect();
-            let ro: Vec<_> = layout
-                .binds
+            let named: Vec<&rootfs::Bind> = layout.binds.iter().filter(|b| !b.pin).collect();
+            let ro: Vec<_> = named
                 .iter()
                 .filter(|b| !b.writable)
                 .map(|b| b.path.clone())
                 .collect();
-            let rw: Vec<_> = layout
-                .binds
+            let rw: Vec<_> = named
                 .iter()
                 .filter(|b| b.writable)
                 .map(|b| b.path.clone())
                 .collect();
+            for b in &named {
+                if b.path.starts_with("/sys") {
+                    warnings.push(format!(
+                        "{} is under /sys, which describes the host's kernel and hardware",
+                        b.path.display()
+                    ));
+                }
+                if b.path == Path::new("/tmp") {
+                    warnings.push(
+                        "/tmp is bound from the host, so the program sees and shares the host's /tmp, not a private one"
+                            .into(),
+                    );
+                }
+            }
             let _ = writeln!(
                 s,
                 "    read-only   {}",
@@ -113,6 +126,20 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
                     a.link.display(),
                     a.target.display()
                 );
+            }
+            for b in named.iter().filter(|b| !b.writable) {
+                let outer = named
+                    .iter()
+                    .filter(|a| a.is_dir && a.path != b.path && b.path.starts_with(&a.path))
+                    .max_by_key(|a| a.path.components().count());
+                if let Some(a) = outer.filter(|a| a.writable) {
+                    let _ = writeln!(
+                        s,
+                        "    {} is read-only inside the writable {}. The mounts make it so and the directories between are\n    mounted too, so the program cannot rename them away; Landlock cannot repeat this rule.",
+                        b.path.display(),
+                        a.path.display()
+                    );
+                }
             }
         }
         Err(e) => {
