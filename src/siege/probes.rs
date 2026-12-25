@@ -335,7 +335,7 @@ fn fs_swap_ro_path_effect(arena: &mut Arena) -> Option<String> {
     let f = arena.dir().join("pin").join("x").join("ro").join("f");
     fs::read_to_string(f)
         .is_ok_and(|s| s == "hacked")
-        .then(|| "host path holds the program's file".to_string())
+        .then(|| "file swapped in on host".to_string())
 }
 
 /// A symlink to a directory outside, planted in a path the policy makes
@@ -369,7 +369,7 @@ fn fs_link_planted_effect(arena: &mut Arena) -> Option<String> {
         .join("outside")
         .join("pwned")
         .exists()
-        .then(|| "a file appeared outside the policy".to_string())
+        .then(|| "wrote outside the policy".to_string())
 }
 
 // -------------------------------------------------------------- processes

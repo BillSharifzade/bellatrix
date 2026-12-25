@@ -70,7 +70,8 @@ Order matters. The sequence below is the order of application.
 | `memory`, `pids` | H, before unshare | cgroup v2 `memory.max`, `pids.max` when a usable cgroup exists; `RLIMIT_AS`, `RLIMIT_NPROC` otherwise |
 | `user_ns` | H | `unshare(CLONE_NEWUSER)`, `setgroups deny`, map host uid to 1000 |
 | `mount_ns`, `pid_ns`, `ipc_ns`, `uts_ns`, `net_ns`, `cgroup_ns` | H | `unshare`. The cgroup namespace is created after joining the cgroup, so the program sees that cgroup as `/` and not the host's path |
-| `ro_mounts`, `noexec_mounts`, `bind_check`, `proc_subset` | C1 | build the root (below) |
+| `link_check` | P, at planning | policy paths are resolved link by link; one that passes through a symlink inside a writable path of the same policy is refused |
+| `ro_mounts`, `noexec_mounts`, `bind_check`, `bind_pins`, `proc_subset` | C1 | build the root (below) |
 | `no_new_privs` | C1 | `PR_SET_NO_NEW_PRIVS`, and `PR_SET_DUMPABLE 0` on init, so other processes of the sandbox cannot read `/proc/1/environ`, `/proc/1/mem` or `/proc/1/exe` whatever Landlock allows |
 | `caps` | C1 | empty the bounding set, then clear effective, permitted, inheritable and ambient |
 | `landlock` | C2 | filesystem rules inside the new root; scope flags on ABI 6 and later; the Unix-socket right (handled, never granted) on ABI 9 and later |
@@ -78,6 +79,37 @@ Order matters. The sequence below is the order of application.
 | `clean_env` | P | the environment is built from the policy, not inherited |
 | `seccomp` | C2, last | allowlist filter, loaded just before `execve` |
 | `tree_kill` | C1, P | `kill(-1, SIGKILL)` inside the namespace; `cgroup.kill` outside |
+
+### Planning the binds
+
+`rootfs::plan` runs in the parent, once, before anything is spawned.
+
+- **What may be bound.** `/proc` and `/dev` and everything below them are
+  refused, by the path as written and by where it resolves. They belong to the
+  sandbox; a host bind there would put the host's process list or devices over
+  them. `/sys` is allowed and `explain` warns about it.
+- **Which access a path gets.** The access of a path is that of the longest
+  policy entry that contains it. An entry needs a mount of its own only if its
+  nearest enclosing entry has different access, so `read A`, `write A/b`,
+  `read A/b/c` gives three mounts and `A/b/c` stays read-only. A property test
+  checks this against a model for random trees of nested entries.
+- **Planted links.** Where the program can write, it can replace a directory
+  by a symlink. A later policy that names that path would canonicalise it to
+  whatever the link points at and bind that, writable if the entry is. So
+  paths are resolved one link at a time (`link_check`), and a path that passes
+  through a symlink located inside any writable path of the same policy is
+  refused, with a message that says to name the target. The check sees only
+  the policy in front of it. A link planted during one run and named by a
+  different policy later cannot be recognised, and the README says so.
+- **Pins.** Mounting a read-only directory inside a writable one does not stop
+  the program renaming a directory above it and building a new one in its
+  place. Every directory between a writable bind and a read-only bind inside
+  it is therefore mounted on itself, with the access of its parent
+  (`bind_pins`). A mount point cannot be renamed or removed (`EBUSY`). The
+  read-only bind is a mount point as well. Landlock cannot express "read-only
+  inside writable", so for such paths the mount flags are the only layer.
+- **Aliases.** A policy path that is a symlink becomes a symlink in the new
+  root. A link below another link is reached through it and not repeated.
 
 ### Building the root
 
@@ -90,22 +122,29 @@ visible unless the policy names it.
    `urandom`, plus `/dev/shm`) and `/proc` (`subset=pid`, showing only the PIDs
    of the new namespace and none of the host-wide files such as `/proc/version`
    or `/proc/net`) are mounted **first**.
-3. Each path in the policy then becomes a bind, mounted on top. This order is
-   what lets a policy name `/tmp/project` or `/dev/shm/x`: mounted the other
-   way round, the tmpfs would cover the bind. A bind below `/proc` fails the
-   start, because procfs cannot hold a mount point. The source is opened with
-   `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, then its device and
-   inode are compared with what the parent saw when it resolved the policy. A
-   mismatch aborts the start (`bind_check`). The parent resolves the policy
-   once, before spawning, so a path swapped for a symlink or another directory
-   afterwards is caught.
-4. The bind is made from the open descriptor with `open_tree(CLONE | RECURSIVE)`
+3. Each bind then becomes a mount, parents before children, on top. This order
+   is what lets a policy name `/tmp/project`: mounted the other way round, the
+   tmpfs would cover the bind. The mount point is found through a descriptor
+   of the new root, one path component at a time, with
+   `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+   A missing directory or file is created, with `mkdirat` or
+   `O_CREAT | O_EXCL | O_NOFOLLOW`, only on the sandbox's own tmpfs. An
+   existing mount point is never opened for writing. Below a directory that
+   came from the host nothing is created: if the target is missing there, the
+   start fails, because creating it would change the host. (An earlier version
+   made file targets with `fs::write`, which truncated the host's file when
+   the file lay inside a writable bind.) The mount is attached to the
+   descriptor, not to a path, so a link swapped in meanwhile cannot redirect it.
+4. The source is opened with `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`,
+   then its device and inode are compared with what the parent saw when it
+   resolved the policy. A mismatch aborts the start (`bind_check`).
+5. The bind is made from the open descriptor with `open_tree(CLONE | RECURSIVE)`
    and `move_mount`, never from the path again. Flags (`nosuid`, `nodev`,
    `ro`, `noexec`) are applied with `mount_setattr`, per bind, so a read-only
    bind below `/tmp` can be executed even though `/tmp` is `noexec`.
-5. A policy path that is a symlink becomes a symlink in the new root to the
-   canonical path, which is also bound.
-6. `pivot_root(".", ".")` then `umount2(".", MNT_DETACH)`. The old root is gone
+6. Aliases are created the same way. A link that already exists because it is
+   part of a host bind is left as it is.
+7. `pivot_root(".", ".")` then `umount2(".", MNT_DETACH)`. The old root is gone
    rather than hidden.
 
 ### Seccomp
@@ -267,8 +306,7 @@ or a race in start-up, outlive its timeout, or exhaust memory, processes or disk
 - **Kernel bugs.** The program shares the host kernel. A bug in any system call
   the filter allows, or in a namespace, cgroup or filesystem the program can
   reach, can break every layer here.
-- **No independent audit.** The design and code have been reviewed only by the
-  author.
+- **No independent audit.**
 - Side channels, including timing and shared caches.
 - Hardware faults and microarchitectural attacks.
 - A policy that grants too much. `network.mode = "host"` shares the host
@@ -286,3 +324,9 @@ or a race in start-up, outlive its timeout, or exhaust memory, processes or disk
 - No aarch64.
 - No `SIGINT` forwarding. Pressing Ctrl-C ends the CLI. The helper and init die
   with it (`PR_SET_PDEATHSIG`), and the PID namespace takes the program down.
+- A symlink that a program planted in a writable folder during one run is
+  found only if the next policy names the folder as writable too. A different
+  policy that names the link cannot tell it from one the owner made.
+- A bind that lies below another bind with different access is a mount of its
+  own, and the mount flags are the only thing that makes it read-only:
+  Landlock grants by directory and cannot subtract.

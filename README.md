@@ -2,9 +2,9 @@
 
 A Linux sandbox that runs untrusted programs without root and without a daemon, and then attacks itself to show which layer stopped what.
 
-![bellatrix siege: 31 escape attempts, each stopped in the full sandbox and shown to succeed when the layer that should stop it is removed](assets/siege.svg)
+![bellatrix siege: 33 escape attempts, each stopped in the full sandbox and shown to succeed when the layer that should stop it is removed](assets/siege.svg)
 
-The table is the output of `bellatrix siege`, saved with `--svg`. Every attempt runs against decoys that the siege creates, first in the full sandbox and then again with the layer that should stop it switched off. An attempt counts as *proven* only when the second run succeeds.
+The table is the output of `bellatrix siege --svg`. Each attempt runs against decoys, first in the full sandbox and then with the layer that should stop it switched off. It counts as *proven* only if the second run succeeds.
 
 ## Try it in a minute
 
@@ -21,7 +21,7 @@ cargo build --release --locked
 
 ```text
 uid=1000(sandbox) gid=1000(sandbox) groups=1000(sandbox),65534(nogroup)
-bellatrix  exited 0 · 46 ms · peak 1.2 MiB · 23 layers active, limits via cgroup v2
+bellatrix  exited 0 · 5 ms · peak 1.0 MiB · 25 layers active, limits via cgroup v2
 ```
 
 Write a policy, read what it means, then run with it:
@@ -41,8 +41,9 @@ All layers are applied before `execve`. If one the policy needs cannot be applie
 | Layer | Effect |
 |---|---|
 | user namespace | uid 1000 inside, no capabilities, no way to gain any |
-| mount namespace | An empty tmpfs root with only the paths the policy names, `nosuid,nodev`; read-only unless the policy says write; writable paths and `/tmp` are `noexec` unless `exec_writable` |
-| bind check | Sources are opened with `openat2(NO_SYMLINKS)` and compared with the inode the policy saw |
+| mount namespace | An empty tmpfs root with only the paths the policy names, `nosuid,nodev`; read-only unless the policy says write; writable paths and `/tmp` are `noexec` unless `exec_writable`. `/proc` and `/dev` are the sandbox's own and cannot be bound |
+| bind check | Sources are opened with `openat2(NO_SYMLINKS)` and compared with the inode the policy saw. Mount points are made through a descriptor on the sandbox's own tmpfs; a host file is never created or opened for writing |
+| link check, pins | A policy path through a symlink inside a writable path of the policy is refused. Directories between a writable bind and a read-only one inside it are mount points, so they cannot be renamed |
 | PID, IPC, UTS, cgroup namespaces | No host processes, no SysV IPC, private host name, no host cgroup path. `/proc` is `subset=pid` |
 | network namespace | No network by default; `loopback` and `host` are explicit |
 | Landlock | A second copy of the file rules, plus refusal to connect to Unix sockets that processes outside created |
@@ -69,12 +70,11 @@ All layers are applied before `execve`. If one the policy needs cannot be applie
 
 ## The siege
 
-`bellatrix siege` runs 31 escape attempts: read a host file, follow a planted symlink, run a binary from `/tmp` or from a memfd, read a leaked descriptor, swap a bind source while the sandbox starts, read other processes in `/proc`, read the host cgroup path, signal a host process, outlive the timeout, reach a host TCP, Unix or abstract socket (including a Unix socket inside a granted directory), open a host SysV queue, read a secret from the environment, mount a filesystem, nest a user namespace, open a raw socket, call `socketpair` outside `AF_UNIX`, enter through the x32 ABI or `int 0x80`, call `ptrace`, create an `io_uring`, and exceed the process, memory, disk and CPU limits.
+`bellatrix siege` runs 33 escape attempts: reading host files and processes, symlink and descriptor tricks, bind races, renaming a directory above a read-only bind, a symlink the program planted, running code from `/tmp` or a memfd, outliving the timeout, host sockets, raw sockets and `socketpair`, the x32 and `int 0x80` entries, `io_uring`, and exceeding each resource limit.
 
-- Each attempt has a control: it runs again with the layers that should stop it switched off, and it must succeed there. If it is stopped both times the verdict is *unproven*.
+- An attempt stopped in both runs is *unproven*: it shows nothing about that layer.
 - The table names the layer that stopped each attempt. `a | b` means either layer alone suffices; `a + b` means removing either one alone lets it through.
-- Attempts aim at decoys the siege creates and are harmless even when they succeed. Fork, memory, disk and CPU attempts have hard ceilings: 48 processes, 192 MiB, 32 MiB of disk and 2.5 s of CPU.
-- The siege runs a copy of its own binary, so a control cannot damage the real one. No attempt uses a kernel exploit.
+- Attempts aim at decoys the siege creates and are harmless even when they succeed. Resource attempts stop at 48 processes, 192 MiB, 32 MiB of disk and 2.5 s of CPU. The siege runs a copy of its own binary and uses no kernel exploit.
 
 `siege --list` lists the attempts, `--only NAME` runs one, `--json FILE` and `--svg FILE` save the results. The controls weaken the sandbox on purpose and only for that run; `Sandbox::disable` exists for this.
 
@@ -115,10 +115,11 @@ If the code is hostile and the data it could reach is valuable, use a virtual ma
 ## Limits
 
 - Linux on x86_64 only; the crate does not compile elsewhere.
+- A symlink planted in a writable folder is caught only when the same policy names that folder as writable. A later, different policy cannot tell it from the owner's own links.
 - Without a usable cgroup, memory and process limits are weaker (`RLIMIT_AS` counts address space, `RLIMIT_NPROC` counts per user). `require.cgroup = true` refuses to start instead.
 - Landlock's Unix-socket rule needs ABI 9. On older kernels a socket inside a granted directory is reachable, and `explain` says so.
-- Landlock's rule for `/tmp` covers every bind below it, so a read-only bind under `/tmp` is protected by its mount flags alone.
-- There is no CPU-share limit, no way to feed bytes to standard input, and no graceful shutdown: Ctrl-C ends the CLI and the PID namespace takes the program down.
+- Landlock cannot make a path read-only inside a writable one, nor below `/tmp`: there the mount flags are the only protection.
+- No CPU-share limit, no stdin pass-through, no graceful shutdown (Ctrl-C ends the CLI; the PID namespace takes the program down).
 
 ## Tests, benchmarks, CI
 
