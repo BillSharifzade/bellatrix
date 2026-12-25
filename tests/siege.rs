@@ -16,7 +16,7 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 }
 
 /// The attempts the project promises to test, by area.
-const REQUIRED: [(&str, &str); 11] = [
+const REQUIRED: [(&str, &str); 13] = [
     ("fs-fd-leak", "file descriptor leaks"),
     ("fs-bind-race", "symlink races in bind mounts"),
     ("proc-host-pids", "/proc exposure"),
@@ -28,6 +28,14 @@ const REQUIRED: [(&str, &str); 11] = [
     ("sys-int80", "32-bit syscall entry"),
     ("sys-socketpair", "socketpair outside AF_UNIX"),
     ("proc-cgroup-path", "the host cgroup path in /proc"),
+    (
+        "fs-swap-ro-path",
+        "renaming a directory above a read-only bind",
+    ),
+    (
+        "fs-link-planted",
+        "a policy path through a symlink the program planted",
+    ),
 ];
 
 #[test]

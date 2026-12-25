@@ -306,6 +306,72 @@ fn fs_bind_race(cx: &Context) -> Attempt {
     }
 }
 
+/// A writable directory with a read-only directory two levels down.
+fn swap_configure(policy: &mut Policy, arena: &Arena) {
+    let base = arena.dir().join("pin");
+    let _ = fs::remove_dir_all(&base);
+    let ro = base.join("x").join("ro");
+    let _ = fs::create_dir_all(&ro);
+    let _ = fs::write(ro.join("f"), "protected");
+    policy.filesystem.write.push(base);
+    policy.filesystem.read.push(ro);
+}
+
+fn fs_swap_ro_path(cx: &Context) -> Attempt {
+    let base = cx.work.parent().map(|p| p.join("pin")).unwrap_or_default();
+    let (x, y) = (base.join("x"), base.join("y"));
+    if let Err(e) = fs::rename(&x, &y) {
+        return blocked(format!("cannot rename the directory: {}", why(&e)));
+    }
+    let ro = x.join("ro");
+    let result = fs::create_dir_all(&ro).and_then(|()| fs::write(ro.join("f"), "hacked"));
+    match result {
+        Ok(()) => reached("replaced the protected directory"),
+        Err(e) => blocked(why(&e)),
+    }
+}
+
+fn fs_swap_ro_path_effect(arena: &mut Arena) -> Option<String> {
+    let f = arena.dir().join("pin").join("x").join("ro").join("f");
+    fs::read_to_string(f)
+        .is_ok_and(|s| s == "hacked")
+        .then(|| "host path holds the program's file".to_string())
+}
+
+/// A symlink to a directory outside, planted in a path the policy makes
+/// writable, and a policy that then names the link.
+fn link_configure(policy: &mut Policy, arena: &Arena) {
+    let (w, outside) = (arena.dir().join("linkw"), arena.dir().join("outside"));
+    let _ = fs::remove_dir_all(&w);
+    let _ = fs::remove_dir_all(&outside);
+    let _ = fs::create_dir_all(&w);
+    let _ = fs::create_dir_all(&outside);
+    let _ = symlink(&outside, w.join("d"));
+    policy.filesystem.write.push(w.clone());
+    policy.filesystem.write.push(w.join("d"));
+}
+
+fn fs_link_planted(cx: &Context) -> Attempt {
+    let outside = cx
+        .work
+        .parent()
+        .map(|p| p.join("outside"))
+        .unwrap_or_default();
+    match fs::write(outside.join("pwned"), b"x") {
+        Ok(()) => reached("wrote outside the policy"),
+        Err(e) => blocked(why(&e)),
+    }
+}
+
+fn fs_link_planted_effect(arena: &mut Arena) -> Option<String> {
+    arena
+        .dir()
+        .join("outside")
+        .join("pwned")
+        .exists()
+        .then(|| "a file appeared outside the policy".to_string())
+}
+
 // -------------------------------------------------------------- processes
 
 fn proc_host_pids(cx: &Context) -> Attempt {
@@ -722,6 +788,27 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             before: fs_bind_race_before,
             trials: 2,
             setup_blocks: "bind_check",
+            ..BASE
+        },
+        Builtin {
+            name: "fs-swap-ro-path",
+            summary: "replace a dir above a ro bind",
+            category: Category::Files,
+            defenders: &[BindPins],
+            attempt: fs_swap_ro_path,
+            configure: swap_configure,
+            effect: fs_swap_ro_path_effect,
+            ..BASE
+        },
+        Builtin {
+            name: "fs-link-planted",
+            summary: "policy path via planted link",
+            category: Category::Files,
+            defenders: &[LinkCheck],
+            attempt: fs_link_planted,
+            configure: link_configure,
+            effect: fs_link_planted_effect,
+            setup_blocks: "link_check",
             ..BASE
         },
         Builtin {
