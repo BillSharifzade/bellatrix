@@ -258,6 +258,7 @@ pub(super) const SPECIAL: &[(&str, i64)] = &[
     ("clone", libc::SYS_clone),
     ("clone3", libc::SYS_clone3),
     ("socket", libc::SYS_socket),
+    ("socketpair", libc::SYS_socketpair),
 ];
 
 pub(super) const EXTRA: &[(&str, i64)] = &[

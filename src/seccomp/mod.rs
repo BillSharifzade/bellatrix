@@ -6,7 +6,7 @@
 //! 1. any architecture other than x86_64 (this includes the 32-bit `int 0x80`
 //!    entry) kills the process;
 //! 2. any syscall number with bit 30 set (the x32 ABI) kills the process;
-//! 3. a few syscalls get argument checks: `clone`, `clone3`, `socket`, `ioctl`;
+//! 3. a few syscalls get argument checks: `clone`, `clone3`, `socket`, `socketpair`, `ioctl`;
 //! 4. every allowed syscall number returns ALLOW;
 //! 5. everything else gets the policy's violation action.
 
@@ -27,6 +27,7 @@ const RET_ERRNO: u32 = 0x0005_0000;
 const RET_ALLOW: u32 = 0x7fff_0000;
 
 const BPF_LD_W_ABS: u16 = 0x20;
+const BPF_AND_K: u16 = 0x54;
 const BPF_JEQ_K: u16 = 0x15;
 const BPF_JGE_K: u16 = 0x35;
 const BPF_JSET_K: u16 = 0x45;
@@ -45,6 +46,12 @@ const CLONE_NS_MASK: u32 = 0x7e02_0080;
 const AF_UNIX: u32 = 1;
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 10;
+const SOCK_STREAM: u32 = 1;
+const SOCK_DGRAM: u32 = 2;
+const SOCK_SEQPACKET: u32 = 5;
+const SOCK_TYPE_MASK: u32 = 0xf;
+const IPPROTO_TCP: u32 = 6;
+const IPPROTO_UDP: u32 = 17;
 const TIOCSTI: u32 = 0x5412;
 const TIOCLINUX: u32 = 0x541c;
 const TIOCCONS: u32 = 0x541d;
@@ -145,7 +152,12 @@ pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
             .find(|(n, _)| *n == name)
             .map_or(0, |(_, nr)| *nr as u32)
     };
-    let special_nrs = [nr_of("clone"), nr_of("clone3"), nr_of("socket")];
+    let special_nrs = [
+        nr_of("clone"),
+        nr_of("clone3"),
+        nr_of("socket"),
+        nr_of("socketpair"),
+    ];
     nrs.retain(|nr| !special_nrs.contains(nr));
 
     let mut p: Vec<sock_filter> = vec![
@@ -183,22 +195,56 @@ pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
         nr_of("clone3"),
         &[stmt(BPF_RET_K, RET_ERRNO | libc::ENOSYS as u32)],
     );
-    // socket: local and IP sockets only; the strict profile has none.
+    // socket: local and IP sockets only, of the plain stream and datagram
+    // kinds. Other families, raw and packet sockets, and protocol numbers such
+    // as SCTP or DCCP are refused: asking for them makes the kernel try to load
+    // a module for the protocol. The strict profile has no sockets.
     let socket_wanted =
         policy.profile == Profile::Standard || policy.allow.iter().any(|a| a == "socket");
     if socket_wanted && !denied("socket") {
-        push_block(
-            &mut p,
-            nr_of("socket"),
-            &[
-                stmt(BPF_LD_W_ABS, off_arg_lo(0)),
-                jump(BPF_JEQ_K, AF_UNIX, 3, 0),
-                jump(BPF_JEQ_K, AF_INET, 2, 0),
-                jump(BPF_JEQ_K, AF_INET6, 1, 0),
-                stmt(BPF_RET_K, default_ret),
-                stmt(BPF_RET_K, RET_ALLOW),
-            ],
-        );
+        let d = default_ret;
+        let body = [
+            stmt(BPF_LD_W_ABS, off_arg_lo(0)),      // 0
+            jump(BPF_JEQ_K, AF_UNIX, 3, 0),         // 1 -> 5
+            jump(BPF_JEQ_K, AF_INET, 8, 0),         // 2 -> 11
+            jump(BPF_JEQ_K, AF_INET6, 7, 0),        // 3 -> 11
+            stmt(BPF_RET_K, d),                     // 4
+            stmt(BPF_LD_W_ABS, off_arg_lo(1)),      // 5  AF_UNIX: type
+            stmt(BPF_AND_K, SOCK_TYPE_MASK),        // 6
+            jump(BPF_JEQ_K, SOCK_STREAM, 13, 0),    // 7 -> 21
+            jump(BPF_JEQ_K, SOCK_DGRAM, 12, 0),     // 8 -> 21
+            jump(BPF_JEQ_K, SOCK_SEQPACKET, 11, 0), // 9 -> 21
+            stmt(BPF_RET_K, d),                     // 10
+            stmt(BPF_LD_W_ABS, off_arg_lo(1)),      // 11 IP: type
+            stmt(BPF_AND_K, SOCK_TYPE_MASK),        // 12
+            jump(BPF_JEQ_K, SOCK_STREAM, 2, 0),     // 13 -> 16
+            jump(BPF_JEQ_K, SOCK_DGRAM, 1, 0),      // 14 -> 16
+            stmt(BPF_RET_K, d),                     // 15
+            stmt(BPF_LD_W_ABS, off_arg_lo(2)),      // 16 IP: protocol
+            jump(BPF_JEQ_K, 0, 3, 0),               // 17 -> 21
+            jump(BPF_JEQ_K, IPPROTO_TCP, 2, 0),     // 18 -> 21
+            jump(BPF_JEQ_K, IPPROTO_UDP, 1, 0),     // 19 -> 21
+            stmt(BPF_RET_K, d),                     // 20
+            stmt(BPF_RET_K, RET_ALLOW),             // 21
+        ];
+        push_block(&mut p, nr_of("socket"), &body);
+    }
+    // socketpair makes sockets too, so it gets the same care: local ones only.
+    if names.contains("socketpair") {
+        let d = default_ret;
+        let body = [
+            stmt(BPF_LD_W_ABS, off_arg_lo(0)),     // 0
+            jump(BPF_JEQ_K, AF_UNIX, 1, 0),        // 1 -> 3
+            stmt(BPF_RET_K, d),                    // 2
+            stmt(BPF_LD_W_ABS, off_arg_lo(1)),     // 3
+            stmt(BPF_AND_K, SOCK_TYPE_MASK),       // 4
+            jump(BPF_JEQ_K, SOCK_STREAM, 3, 0),    // 5 -> 9
+            jump(BPF_JEQ_K, SOCK_DGRAM, 2, 0),     // 6 -> 9
+            jump(BPF_JEQ_K, SOCK_SEQPACKET, 1, 0), // 7 -> 9
+            stmt(BPF_RET_K, d),                    // 8
+            stmt(BPF_RET_K, RET_ALLOW),            // 9
+        ];
+        push_block(&mut p, nr_of("socketpair"), &body);
     }
     // ioctl: no terminal input injection.
     if let Some(nr) = nrs
@@ -275,6 +321,7 @@ mod tests {
             match i.code {
                 BPF_LD_W_ABS => a = load(i.k),
                 BPF_RET_K => return i.k,
+                BPF_AND_K => a &= i.k,
                 BPF_JA => pc += i.k as usize,
                 BPF_JEQ_K => pc += usize::from(if a == i.k { i.jt } else { i.jf }),
                 BPF_JGE_K => pc += usize::from(if a >= i.k { i.jt } else { i.jf }),
@@ -397,6 +444,79 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn socket_types_and_protocols_are_limited() {
+        let p = compile(&Seccomp::default(), false);
+        let flags = 0o2_004_000u64; // SOCK_CLOEXEC | SOCK_NONBLOCK
+        let call = |domain: u64, ty: u64, proto: u64| {
+            verdict(&p, libc::SYS_socket, [domain, ty, proto, 0, 0, 0])
+        };
+        // Ordinary sockets, with the flag bits that libc adds.
+        for (d, t, proto) in [
+            (2, 1, 0),
+            (2, 2, 0),
+            (10, 1, 6),
+            (10, 2, 17),
+            (1, 1, 0),
+            (1, 2, 0),
+            (1, 5, 0),
+        ] {
+            assert_eq!(call(d, t, proto), RET_ALLOW, "{d} {t} {proto}");
+            assert_eq!(
+                call(d, t | flags, proto),
+                RET_ALLOW,
+                "{d} {t} {proto} flags"
+            );
+        }
+        // Raw and packet sockets, other protocols that load modules (SCTP,
+        // DCCP, UDP-Lite), and unknown types.
+        for (d, t, proto) in [
+            (2, 3, 0),
+            (2, 3, 255),
+            (2, 1, 132),
+            (2, 5, 132),
+            (2, 6, 33),
+            (10, 2, 136),
+            (2, 4, 0),
+            (1, 3, 0),
+            (2, 0, 0),
+        ] {
+            assert_eq!(call(d, t, proto), EPERM_RET, "{d} {t} {proto}");
+            assert_eq!(
+                call(d, t | flags, proto),
+                EPERM_RET,
+                "{d} {t} {proto} flags"
+            );
+        }
+    }
+
+    #[test]
+    fn socketpair_is_for_unix_sockets_only() {
+        let p = compile(&Seccomp::default(), false);
+        let call =
+            |domain: u64, ty: u64| verdict(&p, libc::SYS_socketpair, [domain, ty, 0, 0, 0, 0]);
+        for t in [1u64, 2, 5, 1 | 0o2_004_000] {
+            assert_eq!(call(1, t), RET_ALLOW, "type {t}");
+        }
+        // AF_NETLINK, AF_INET, AF_VSOCK, AF_KCM, AF_QIPCRTR and a few others.
+        for d in [0u64, 2, 10, 16, 17, 38, 40, 41, 42, 43, 44, 45] {
+            assert_eq!(call(d, 1), EPERM_RET, "domain {d}");
+        }
+        assert_eq!(call(1, 3), EPERM_RET);
+        // The strict profile has no sockets, and so no socketpair.
+        let strict = compile(
+            &Seccomp {
+                profile: Profile::Strict,
+                ..Seccomp::default()
+            },
+            false,
+        );
+        assert_eq!(
+            verdict(&strict, libc::SYS_socketpair, [1, 1, 0, 0, 0, 0]),
+            EPERM_RET
+        );
     }
 
     #[test]
@@ -526,7 +646,13 @@ mod tests {
             let known: std::collections::HashMap<u32, &str> = [BASE, NET, FORKS, SPECIAL, EXTRA]
                 .into_iter().flatten().map(|(n, nr)| (*nr as u32, *n)).collect();
             let got = run(p.instructions(), AUDIT_ARCH_X86_64, nr, [0; 6]);
-            let special = [libc::SYS_clone, libc::SYS_clone3, libc::SYS_socket, libc::SYS_ioctl];
+            let special = [
+                libc::SYS_clone,
+                libc::SYS_clone3,
+                libc::SYS_socket,
+                libc::SYS_socketpair,
+                libc::SYS_ioctl,
+            ];
             if !special.contains(&i64::from(nr)) {
                 let expect = match known.get(&nr) {
                     Some(n) if names.contains(n) => RET_ALLOW,
