@@ -27,6 +27,9 @@ pub mod seccomp;
 pub mod siege;
 #[allow(unsafe_code)]
 pub mod sys;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod testutil;
 
 pub use error::{Error, SetupError};
 pub use layer::{Layer, LayerState};

@@ -15,12 +15,12 @@
 //!   io_uring and SysV message queues;
 //! * nothing else.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn cvt(ret: libc::c_long) -> io::Result<libc::c_long> {
@@ -330,8 +330,10 @@ const AT_RECURSIVE: u32 = 0x8000;
 const OPEN_TREE_CLONE: u32 = 1;
 const OPEN_TREE_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
 const MOVE_MOUNT_F_EMPTY_PATH: u32 = 4;
+const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
 const RESOLVE_NO_MAGICLINKS: u64 = 2;
 const RESOLVE_NO_SYMLINKS: u64 = 4;
+const RESOLVE_IN_ROOT: u64 = 0x10;
 
 /// Mount attribute: read-only.
 pub const MOUNT_ATTR_RDONLY: u64 = 0x1;
@@ -357,6 +359,23 @@ struct OpenHow {
     resolve: u64,
 }
 
+fn openat2(dir: libc::c_int, name: &CStr, how: &OpenHow) -> io::Result<OwnedFd> {
+    // SAFETY: `name` is a NUL-terminated string and `how` a valid `repr(C)`
+    // struct; both outlive the call, and the size passed is its real size.
+    let fd = cvt(unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir,
+            name.as_ptr(),
+            std::ptr::from_ref(how),
+            std::mem::size_of::<OpenHow>(),
+        )
+    })?;
+    let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("bad fd"))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Opens `path` as an `O_PATH` descriptor, failing if any component is a
 /// symbolic link (or a magic link such as `/proc/self/fd/N`).
 pub fn open_path_no_symlinks(path: &Path) -> io::Result<OwnedFd> {
@@ -366,20 +385,60 @@ pub fn open_path_no_symlinks(path: &Path) -> io::Result<OwnedFd> {
         mode: 0,
         resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
     };
-    // SAFETY: `c` is a NUL-terminated string and `how` a valid `repr(C)`
-    // struct; both outlive the call, and the size passed is its real size.
-    let fd = cvt(unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            libc::AT_FDCWD,
+    openat2(libc::AT_FDCWD, &c, &how)
+}
+
+/// Opens the single path component `name` below the directory `dir`, never
+/// following a symbolic link or leaving `dir`. `flags` are the usual `open`
+/// flags; `O_NOFOLLOW` and `O_CLOEXEC` are always added.
+pub fn open_in(dir: BorrowedFd<'_>, name: &OsStr, flags: i32, mode: u32) -> io::Result<OwnedFd> {
+    let c = cstr(Path::new(name))?;
+    let how = OpenHow {
+        flags: (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        mode: u64::from(mode),
+        resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_IN_ROOT,
+    };
+    openat2(dir.as_raw_fd(), &c, &how)
+}
+
+/// Creates the directory `name` below `dir`.
+pub fn mkdir_in(dir: BorrowedFd<'_>, name: &OsStr, mode: u32) -> io::Result<()> {
+    let c = cstr(Path::new(name))?;
+    // SAFETY: `c` is NUL-terminated and outlives the call.
+    cvt(libc::c_long::from(unsafe {
+        libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode)
+    }))
+    .map(drop)
+}
+
+/// Creates the symbolic link `name` below `dir`, pointing at `target`.
+pub fn symlink_in(target: &Path, dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    let t = cstr(target)?;
+    let c = cstr(Path::new(name))?;
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    cvt(libc::c_long::from(unsafe {
+        libc::symlinkat(t.as_ptr(), dir.as_raw_fd(), c.as_ptr())
+    }))
+    .map(drop)
+}
+
+/// Reads the symbolic link `name` below `dir`. Fails with `EINVAL` if `name`
+/// is not a link and with `ENOENT` if it does not exist.
+pub fn readlink_in(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<PathBuf> {
+    let c = cstr(Path::new(name))?;
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `c` is NUL-terminated and `buf` is valid for `buf.len()` bytes.
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
             c.as_ptr(),
-            &raw const how,
-            std::mem::size_of::<OpenHow>(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
         )
-    })?;
-    let fd = RawFd::try_from(fd).map_err(|_| io::Error::other("bad fd"))?;
-    // SAFETY: the kernel returned a new descriptor that nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    buf.truncate(n);
+    Ok(PathBuf::from(OsString::from_vec(buf)))
 }
 
 /// Clones the mount tree at `fd` (recursively) into a detached mount.
@@ -434,6 +493,22 @@ pub fn move_mount(fd: BorrowedFd<'_>, target: &Path) -> io::Result<()> {
             libc::AT_FDCWD,
             t.as_ptr(),
             MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    })
+    .map(drop)
+}
+
+/// Attaches a detached mount to the file or directory `to` is open on.
+pub fn move_mount_to_fd(fd: BorrowedFd<'_>, to: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: both paths are static empty C strings; the rest are integers.
+    cvt(unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            to.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
         )
     })
     .map(drop)
@@ -591,11 +666,8 @@ mod tests {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
 
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("bellatrix-sys-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> crate::testutil::TempDir {
+        crate::testutil::TempDir::new(&format!("sys-{name}"))
     }
 
     #[test]
@@ -631,6 +703,71 @@ mod tests {
         assert!(open_path_no_symlinks(&d.join("dirlink").join("target")).is_err());
         // So are magic links.
         assert!(open_path_no_symlinks(Path::new("/proc/self/exe")).is_err());
+    }
+
+    #[test]
+    fn the_component_wrappers_never_follow_links() {
+        use std::ffi::OsStr;
+        let d = temp_dir("in");
+        let outside = temp_dir("in-outside");
+        let dir = fs::File::open(&*d).unwrap();
+        let name = |s: &str| OsStr::new(s).to_owned();
+
+        mkdir_in(dir.as_fd(), &name("sub"), 0o755).unwrap();
+        assert!(d.join("sub").is_dir());
+        assert_eq!(
+            mkdir_in(dir.as_fd(), &name("sub"), 0o755)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EEXIST)
+        );
+
+        // O_EXCL refuses an existing file and leaves its content alone.
+        fs::write(d.join("keep"), "precious").unwrap();
+        let excl = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
+        assert!(open_in(dir.as_fd(), &name("keep"), excl, 0o600).is_err());
+        assert_eq!(fs::read_to_string(d.join("keep")).unwrap(), "precious");
+        drop(open_in(dir.as_fd(), &name("new"), excl, 0o600).unwrap());
+        assert!(d.join("new").is_file());
+
+        // A symlink is refused, as the last component and as a middle one.
+        symlink_in(&outside, dir.as_fd(), &name("lnk")).unwrap();
+        assert_eq!(
+            readlink_in(dir.as_fd(), &name("lnk")).unwrap(),
+            outside.to_path_buf()
+        );
+        // With O_PATH the link itself is opened, which the caller can see.
+        let link = open_in(dir.as_fd(), &name("lnk"), libc::O_PATH, 0).unwrap();
+        assert!(
+            fs::File::from(link)
+                .metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            open_in(
+                dir.as_fd(),
+                &name("lnk"),
+                libc::O_PATH | libc::O_DIRECTORY,
+                0
+            )
+            .is_err()
+        );
+        assert!(open_in(dir.as_fd(), &name("lnk"), excl, 0o600).is_err());
+        assert!(!outside.join("lnk").exists());
+        assert_eq!(
+            readlink_in(dir.as_fd(), &name("keep"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            readlink_in(dir.as_fd(), &name("absent"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
     }
 
     #[test]
