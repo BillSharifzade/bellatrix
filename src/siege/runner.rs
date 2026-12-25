@@ -48,6 +48,7 @@ fn base_policy(arena: &Arena) -> Policy {
     p.filesystem.read = vec![
         cx.exe.parent().map(Into::into).unwrap_or_default(),
         cx.read_only.clone(),
+        cx.bound_socket.parent().map(Into::into).unwrap_or_default(),
     ];
     p.filesystem.write = vec![cx.work.clone()];
     p.filesystem.tmp_size = Size(8 << 20);

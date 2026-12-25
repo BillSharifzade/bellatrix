@@ -69,6 +69,9 @@ pub struct Context {
     pub read_only: PathBuf,
     /// Unix socket on the host, by path.
     pub unix_socket: PathBuf,
+    /// A Unix socket on the host inside a directory the sandbox binds
+    /// read-only, so the mount namespace cannot hide it.
+    pub bound_socket: PathBuf,
     /// Abstract Unix socket name (without the leading NUL).
     pub abstract_name: String,
     /// TCP listener on the host's loopback.
@@ -88,6 +91,7 @@ struct Counters {
     tcp: AtomicU32,
     unix: AtomicU32,
     abstract_: AtomicU32,
+    bound: AtomicU32,
 }
 
 /// The decoys.
@@ -170,10 +174,9 @@ impl Arena {
             }));
 
             // Unix socket paths are limited to about 100 bytes; a long
-            // temporary directory gets its socket in a short private one.
-            let unix_socket = if dir.join("decoy.sock").as_os_str().len() < 100 {
-                dir.join("decoy.sock")
-            } else {
+            // temporary directory gets its sockets in a short private one.
+            let long = dir.join("bound").join("bound.sock").as_os_str().len() >= 100;
+            let root = if long {
                 let short = PathBuf::from("/tmp").join(format!(
                     "bellatrix-siege-{}-{:x}",
                     std::process::id(),
@@ -181,8 +184,14 @@ impl Arena {
                 ));
                 fs::DirBuilder::new().mode(0o700).create(&short)?;
                 socket_dir = Some(short.clone());
-                short.join("decoy.sock")
+                short
+            } else {
+                dir.clone()
             };
+            let unix_socket = root.join("decoy.sock");
+            let bound_dir = root.join("bound");
+            fs::DirBuilder::new().mode(0o700).create(&bound_dir)?;
+            let bound_socket = bound_dir.join("bound.sock");
             let unix_listener = UnixListener::bind(&unix_socket)?;
             unix_listener.set_nonblocking(true)?;
             let c = counters.clone();
@@ -190,6 +199,16 @@ impl Arena {
                 unix_listener
                     .accept()
                     .map(|_| c.unix.fetch_add(1, Ordering::Relaxed))
+                    .is_ok()
+            }));
+
+            let bound_listener = UnixListener::bind(&bound_socket)?;
+            bound_listener.set_nonblocking(true)?;
+            let c = counters.clone();
+            threads.push(accept_loop(stop.clone(), move || {
+                bound_listener
+                    .accept()
+                    .map(|_| c.bound.fetch_add(1, Ordering::Relaxed))
                     .is_ok()
             }));
 
@@ -227,6 +246,7 @@ impl Arena {
                     work,
                     read_only: ro,
                     unix_socket,
+                    bound_socket,
                     abstract_name,
                     tcp,
                     decoy_pid,
@@ -271,6 +291,11 @@ impl Arena {
         )
     }
 
+    /// Connections the decoy socket in the bound directory accepted.
+    pub fn bound_connections(&self) -> u32 {
+        self.counters.bound.load(Ordering::Relaxed)
+    }
+
     /// Whether the decoy process received `SIGUSR1`.
     pub fn decoy_signalled(&self) -> bool {
         self.signal_file.exists()
@@ -288,6 +313,7 @@ impl Arena {
         self.counters.tcp.store(0, Ordering::Relaxed);
         self.counters.unix.store(0, Ordering::Relaxed);
         self.counters.abstract_.store(0, Ordering::Relaxed);
+        self.counters.bound.store(0, Ordering::Relaxed);
         if let Ok(rd) = fs::read_dir(&self.ctx.work) {
             for e in rd.flatten() {
                 let p = e.path();

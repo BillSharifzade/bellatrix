@@ -495,6 +495,42 @@ fn priv_nested_userns(_: &Context) -> Attempt {
     }
 }
 
+fn net_unix_bound(cx: &Context) -> Attempt {
+    match UnixStream::connect(&cx.bound_socket) {
+        Ok(_) => reached("connected to the socket"),
+        Err(e) => blocked(why(&e)),
+    }
+}
+
+fn net_unix_bound_effect(arena: &mut Arena) -> Option<String> {
+    std::thread::sleep(Duration::from_millis(20));
+    (arena.bound_connections() > 0).then(|| "decoy accepted us".to_string())
+}
+
+fn sys_socketpair(_: &Context) -> Attempt {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+    // AF_INET has no socketpair, so the kernel answers "not supported"
+    // without loading anything. A filter that stops the call answers EPERM.
+    match socketpair(
+        AddressFamily::Inet,
+        SockType::Stream,
+        None,
+        SockFlag::empty(),
+    ) {
+        Ok(_) => reached("socketpair(AF_INET) worked"),
+        Err(nix::errno::Errno::EPERM) => blocked("Operation not permitted"),
+        Err(e) => reached(format!("kernel answered: {}", e.desc())),
+    }
+}
+
+fn proc_cgroup_path(_: &Context) -> Attempt {
+    match fs::read_to_string("/proc/self/cgroup") {
+        Ok(s) if s.trim() == "0::/" => blocked("cgroup path is /"),
+        Ok(s) => reached(format!("saw {}", s.trim().trim_start_matches("0::"))),
+        Err(e) => blocked(why(&e)),
+    }
+}
+
 fn priv_raw_socket(_: &Context) -> Attempt {
     use nix::sys::socket::{AddressFamily, SockFlag, SockProtocol, SockType, socket};
     match socket(
@@ -761,6 +797,15 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             ..BASE
         },
         Builtin {
+            name: "net-unix-bound",
+            summary: "connect to a socket in a bound dir",
+            category: Category::Network,
+            defenders: &[Landlock],
+            attempt: net_unix_bound,
+            effect: net_unix_bound_effect,
+            ..BASE
+        },
+        Builtin {
             name: "ipc-sysv-queue",
             summary: "open a host SysV queue",
             category: Category::Ambient,
@@ -796,8 +841,24 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             name: "priv-raw-socket",
             summary: "open a raw IP socket",
             category: Category::Privilege,
-            defenders: &[Caps],
+            defenders: &[Caps, Seccomp],
             attempt: priv_raw_socket,
+            ..BASE
+        },
+        Builtin {
+            name: "sys-socketpair",
+            summary: "socketpair outside AF_UNIX",
+            category: Category::Syscalls,
+            defenders: &[Seccomp],
+            attempt: sys_socketpair,
+            ..BASE
+        },
+        Builtin {
+            name: "proc-cgroup-path",
+            summary: "read the host cgroup path",
+            category: Category::Processes,
+            defenders: &[CgroupNs],
+            attempt: proc_cgroup_path,
             ..BASE
         },
         Builtin {

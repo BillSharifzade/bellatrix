@@ -16,7 +16,7 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 }
 
 /// The attempts the project promises to test, by area.
-const REQUIRED: [(&str, &str); 9] = [
+const REQUIRED: [(&str, &str); 11] = [
     ("fs-fd-leak", "file descriptor leaks"),
     ("fs-bind-race", "symlink races in bind mounts"),
     ("proc-host-pids", "/proc exposure"),
@@ -26,6 +26,8 @@ const REQUIRED: [(&str, &str); 9] = [
     ("tree-after-exit", "children surviving the program"),
     ("sys-x32", "x32 syscall entry"),
     ("sys-int80", "32-bit syscall entry"),
+    ("sys-socketpair", "socketpair outside AF_UNIX"),
+    ("proc-cgroup-path", "the host cgroup path in /proc"),
 ];
 
 #[test]
@@ -67,6 +69,17 @@ fn the_full_siege_contains_everything_and_proves_it() {
             "{name}: the control must succeed"
         );
         assert_eq!(control.disabled, row.defenders);
+    }
+
+    // Landlock can refuse connections to a Unix socket inside a granted
+    // directory from ABI 9 on. Before that, the attempt cannot be proven.
+    let bound = report
+        .rows
+        .iter()
+        .find(|r| r.name == "net-unix-bound")
+        .expect("net-unix-bound is missing");
+    if report.landlock_abi.is_some_and(|abi| abi >= 9) {
+        assert_eq!(bound.verdict, Verdict::Proven, "{bound:?}");
     }
 
     // The 32-bit and x32 entries are stopped by the filter killing the process,
