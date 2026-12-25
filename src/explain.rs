@@ -7,6 +7,7 @@ use crate::cgroup;
 use crate::policy::{NetMode, Policy, ProcMode, Profile, Stdin, Violation};
 use crate::rootfs;
 use crate::seccomp;
+use crate::sys;
 
 fn list(paths: &[std::path::PathBuf]) -> String {
     paths
@@ -14,6 +15,34 @@ fn list(paths: &[std::path::PathBuf]) -> String {
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Unix sockets (as files) inside `dirs`, looked for a few levels deep.
+fn find_sockets(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut found = Vec::new();
+    let mut budget = 5000usize;
+    let mut stack: Vec<(std::path::PathBuf, u32)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if budget == 0 {
+                return found;
+            }
+            budget -= 1;
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_socket() {
+                found.push(e.path());
+            } else if t.is_dir() && depth < 3 {
+                stack.push((e.path(), depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found.truncate(5);
+    found
 }
 
 /// Describes `policy` in words. Paths are resolved against this machine, and
@@ -29,7 +58,7 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
 
     let _ = writeln!(
         s,
-        "The program runs as an unprivileged user (uid 1000) with no capabilities and no way to gain any. It has\nits own user, mount, PID, IPC and UTS namespaces and its own host name, \"{}\".\n",
+        "The program runs as an unprivileged user (uid 1000) with no capabilities and no way to gain any. It has\nits own user, mount, PID, IPC, UTS and cgroup namespaces and its own host name, \"{}\".\n",
         policy.process.hostname
     );
 
@@ -38,8 +67,15 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
         s,
         "  It starts with an empty root and sees only these paths:"
     );
+    let mut bind_dirs: Vec<std::path::PathBuf> = Vec::new();
     match rootfs::plan(policy) {
         Ok(layout) => {
+            bind_dirs = layout
+                .binds
+                .iter()
+                .filter(|b| b.is_dir)
+                .map(|b| b.path.clone())
+                .collect();
             let ro: Vec<_> = layout
                 .binds
                 .iter()
@@ -126,8 +162,32 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
         NetMode::None => {
             let _ = writeln!(
                 s,
-                "  None. A new network namespace with no interfaces up: it cannot reach the internet, other machines,\n  or services on this machine, including Unix sockets and abstract sockets."
+                "  None. A new network namespace with no interfaces up: it cannot reach the internet, other machines,\n  or TCP services on this machine, and abstract Unix sockets are cut off with it."
             );
+            match sys::landlock_abi() {
+                Some(abi) if abi >= 9 => {
+                    let _ = writeln!(
+                        s,
+                        "  Unix sockets that exist as files are out of reach as well: Landlock (ABI {abi} here) refuses to connect\n  to a socket another process created, even inside a directory the policy grants."
+                    );
+                }
+                other => {
+                    let which = other.map_or("none".to_string(), |a| format!("ABI {a}"));
+                    let _ = writeln!(
+                        s,
+                        "  Unix sockets that exist as files are reachable if they sit inside a directory the policy grants:\n  Landlock here ({which}) cannot refuse them. Anywhere else the mounts hide them."
+                    );
+                    let sockets = find_sockets(&bind_dirs);
+                    if sockets.is_empty() {
+                        warnings.push("this kernel's Landlock cannot block connections to Unix sockets: a socket inside a granted directory is reachable".into());
+                    } else {
+                        warnings.push(format!(
+                            "this kernel's Landlock cannot block connections to Unix sockets, and a granted directory holds some: {}",
+                            list(&sockets)
+                        ));
+                    }
+                }
+            }
         }
         NetMode::Loopback => {
             let _ = writeln!(
@@ -170,7 +230,7 @@ pub fn explain(policy: &Policy, source: Option<&Path>) -> String {
                 )
             );
             if cg.is_err() {
-                warnings.push("no delegated cgroup on this machine: the memory limit falls back to RLIMIT_AS, which counts address space".into());
+                warnings.push("no usable cgroup on this machine: the memory limit falls back to RLIMIT_AS, which counts address space".into());
             }
         }
         None => {
