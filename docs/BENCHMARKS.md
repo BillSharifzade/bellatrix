@@ -16,49 +16,24 @@ The script prints the load average and the number of CPUs available before the t
 
 The sandboxed start-up includes creating and removing a cgroup, a temporary root, six namespaces and the mounts. It starts a second process (the helper) from the same binary and forks twice more. Run time excludes start-up.
 
-## Recorded runs
+## Recorded run
 
-Hardware: 13th Gen Intel Core i7-13620H, 16 threads. Kernel 7.3.9-zen1-1-zen. Limits through cgroup v2. Benchmarks ran on 6 of the 16 threads (CPUs 10 to 15), shared with other jobs.
-
-### Run A: `codegen-units = 1`, load average 25
-
-```text
-load average before the run (1, 5, 15 min): 25.08 27.26 25.01
+13th Gen Intel Core i7-13620H, ten hardware threads visible, kernel 7.3.9-zen1-1-zen, limits through cgroup v2, no other program using more than a few percent of the CPU.
 
 | start-up of `true` (300 runs each) | p50 | p99 | mean |
 |---|---:|---:|---:|
-| plain spawn | 33.98 ms | 81.93 ms | 35.53 ms |
-| `Sandbox::run` | 245.35 ms | 396.93 ms | 246.12 ms |
-| difference | +211.37 ms | +315.00 ms | +210.59 ms |
+| plain spawn | 0.29 ms | 0.41 ms | 0.30 ms |
+| `Sandbox::run` | 9.12 ms | 20.45 ms | 9.38 ms |
+| difference | +8.83 ms | +20.04 ms | +9.08 ms |
 
 | run time (median of 7, loop time inside the program) | plain | sandboxed | overhead |
 |---|---:|---:|---:|
-| syscall-heavy (3000000 calls: getppid, read, open) | 5702 ms | 6076 ms | +6.6% |
-| CPU-heavy (400000000 xorshift steps) | 728 ms | 713 ms | -2.1% |
-```
-
-### Run B: `codegen-units = 4`, load average 31, 100 start-ups and 3 rounds
-
-```text
-load average before the run (1, 5, 15 min): 31.47 31.83 33.21
-
-| start-up of `true` (100 runs each) | p50 | p99 | mean |
-|---|---:|---:|---:|
-| plain spawn | 5.62 ms | 10.45 ms | 5.99 ms |
-| `Sandbox::run` | 53.18 ms | 83.10 ms | 54.00 ms |
-| difference | +47.56 ms | +72.65 ms | +48.01 ms |
-
-| run time (median of 3, loop time inside the program) | plain | sandboxed | overhead |
-|---|---:|---:|---:|
-| syscall-heavy (3000000 calls: getppid, read, open) | 5347 ms | 6749 ms | +26.2% |
-| CPU-heavy (400000000 xorshift steps) | 3503 ms | 3906 ms | +11.5% |
-```
+| syscall-heavy (3000000 calls: getppid, read, open) | 707 ms | 827 ms | +17.0% |
+| CPU-heavy (400000000 xorshift steps) | 677 ms | 675 ms | -0.4% |
 
 ## Reading the figures
 
-- Both runs took place on a busy machine. A plain spawn of `true` took 34 ms at the median in run A and 5.6 ms in run B, so waiting for a CPU dominates. How much of the sandboxed start-up is the sandbox's own work cannot be read from these runs.
-- The CPU-heavy loop took 728 ms plain in run A and 3503 ms plain in run B. The spread comes from the load.
-- The sandbox cannot make a loop faster, so the -2.1% in run A is noise. The size of the syscall-heavy overhead, and how much of it is the seccomp filter, is not established by these runs.
-- Run A used the release profile with `codegen-units = 1`. The profile was then changed to 4 to reduce the memory the build needs. Only run B used it.
+- A sandboxed start costs about 9 ms at the median. That buys a cgroup, six namespaces, a new root and two extra processes, all created and removed for each run.
+- A program that computes runs at full speed: the -0.4% is noise.
+- A program that does nothing but system calls pays for the filter. Two runs a few minutes apart gave 17% and 9%, so read it as roughly a tenth to a fifth. How much of it is seccomp and how much Landlock was not measured.
 - Only a plain spawn of the same program was compared. No other sandbox was run, so there is no comparison with other software.
-- A run on an idle machine is still needed.

@@ -123,7 +123,9 @@ If the code is hostile and the data it could reach is valuable, use a virtual ma
 
 ## Tests, benchmarks, CI
 
-`cargo test --locked` runs the unit and integration tests. Tests that need user namespaces print `SKIPPED` to standard error when the machine lacks them. [docs/TESTING.md](docs/TESTING.md) lists what is covered and how CI handles restricted runners. `scripts/bench.sh` measures start-up and run-time overhead; [docs/BENCHMARKS.md](docs/BENCHMARKS.md) holds the figures and the conditions they were taken under.
+`cargo test --locked` runs the unit and integration tests. Tests that need user namespaces print `SKIPPED` to standard error when the machine lacks them. [docs/TESTING.md](docs/TESTING.md) lists what is covered and how CI handles restricted runners.
+
+On an idle i7-13620H a sandboxed start takes about 9 ms at the median, against 0.3 ms for a plain one. After that, a program that computes runs at full speed, and one that only makes system calls runs 9 to 17% slower. `scripts/bench.sh` measures both; [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the tables and conditions.
 
 ## Licence
 
