@@ -6,7 +6,7 @@ cargo test --locked
 
 ## What is covered
 
-56 unit tests (7 of them property tests, using `proptest`) and the integration tests in `tests/`.
+59 unit tests (property tests among them, using `proptest`), 26 end-to-end tests of the sandbox and 3 tests of the siege (`tests/`).
 
 Unit tests:
 
