@@ -67,13 +67,13 @@ Order matters. The sequence below is the order of application.
 | Layer | Where | What it does |
 |---|---|---|
 | `cpu_time`, `file_size`, `open_files` | C2 | `setrlimit` |
-| `memory`, `pids` | H, before unshare | cgroup v2 `memory.max`, `pids.max` when a delegated cgroup exists; `RLIMIT_AS`, `RLIMIT_NPROC` otherwise |
+| `memory`, `pids` | H, before unshare | cgroup v2 `memory.max`, `pids.max` when a usable cgroup exists; `RLIMIT_AS`, `RLIMIT_NPROC` otherwise |
 | `user_ns` | H | `unshare(CLONE_NEWUSER)`, `setgroups deny`, map host uid to 1000 |
-| `mount_ns`, `pid_ns`, `ipc_ns`, `uts_ns`, `net_ns` | H | `unshare` |
+| `mount_ns`, `pid_ns`, `ipc_ns`, `uts_ns`, `net_ns`, `cgroup_ns` | H | `unshare`. The cgroup namespace is created after joining the cgroup, so the program sees that cgroup as `/` and not the host's path |
 | `ro_mounts`, `noexec_mounts`, `bind_check`, `proc_subset` | C1 | build the root (below) |
-| `no_new_privs` | C1 | `PR_SET_NO_NEW_PRIVS` |
+| `no_new_privs` | C1 | `PR_SET_NO_NEW_PRIVS`, and `PR_SET_DUMPABLE 0` on init, so other processes of the sandbox cannot read `/proc/1/environ`, `/proc/1/mem` or `/proc/1/exe` whatever Landlock allows |
 | `caps` | C1 | empty the bounding set, then clear effective, permitted, inheritable and ambient |
-| `landlock` | C2 | filesystem rules inside the new root, plus scope flags on ABI 6 and later |
+| `landlock` | C2 | filesystem rules inside the new root; scope flags on ABI 6 and later; the Unix-socket right (handled, never granted) on ABI 9 and later |
 | `fd_close` | C2 | `close_range` for every descriptor above 3, then `CLOEXEC` on 3 |
 | `clean_env` | P | the environment is built from the policy, not inherited |
 | `seccomp` | C2, last | allowlist filter, loaded just before `execve` |
@@ -84,22 +84,27 @@ Order matters. The sequence below is the order of application.
 The root is a tmpfs in a private temporary directory. Nothing on the host is
 visible unless the policy names it.
 
-1. Each path in the policy becomes a bind. The source is opened with
+1. The root tmpfs is created, with synthetic `/etc/passwd` and `/etc/group`.
+2. The sandbox's own `/tmp` (size-limited, `noexec` unless `exec_writable`),
+   `/dev` (a tmpfs holding bind-mounted `null`, `zero`, `full`, `random`,
+   `urandom`, plus `/dev/shm`) and `/proc` (`subset=pid`, showing only the PIDs
+   of the new namespace and none of the host-wide files such as `/proc/version`
+   or `/proc/net`) are mounted **first**.
+3. Each path in the policy then becomes a bind, mounted on top. This order is
+   what lets a policy name `/tmp/project` or `/dev/shm/x`: mounted the other
+   way round, the tmpfs would cover the bind. A bind below `/proc` fails the
+   start, because procfs cannot hold a mount point. The source is opened with
    `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, then its device and
    inode are compared with what the parent saw when it resolved the policy. A
    mismatch aborts the start (`bind_check`). The parent resolves the policy
    once, before spawning, so a path swapped for a symlink or another directory
    afterwards is caught.
-2. The bind is made from the open descriptor with `open_tree(CLONE | RECURSIVE)`
+4. The bind is made from the open descriptor with `open_tree(CLONE | RECURSIVE)`
    and `move_mount`, never from the path again. Flags (`nosuid`, `nodev`,
-   `ro`, `noexec`) are applied with `mount_setattr`.
-3. A policy path that is a symlink becomes a symlink in the new root to the
+   `ro`, `noexec`) are applied with `mount_setattr`, per bind, so a read-only
+   bind below `/tmp` can be executed even though `/tmp` is `noexec`.
+5. A policy path that is a symlink becomes a symlink in the new root to the
    canonical path, which is also bound.
-4. `/etc/passwd` and `/etc/group` are synthetic. `/tmp` is a size-limited
-   tmpfs, `noexec` unless `exec_writable` is set. `/dev` is a tmpfs holding
-   bind-mounted `null`, `zero`, `full`, `random`, `urandom`.
-5. `/proc` is mounted with `subset=pid`. It shows the PIDs of the new namespace
-   and none of the host-wide files such as `/proc/version` or `/proc/net`.
 6. `pivot_root(".", ".")` then `umount2(".", MNT_DETACH)`. The old root is gone
    rather than hidden.
 
@@ -113,7 +118,9 @@ loaded with `prctl`. Checks run in this order:
    `int 0x80` entry reports the i386 architecture and is caught by rule 1.
 3. Special cases with argument checks: `clone` (refuse namespace flags),
    `clone3` (`ENOSYS`, so libc falls back to `clone`), `socket` (only
-   `AF_UNIX`, `AF_INET`, `AF_INET6`), `ioctl` (refuse `TIOCSTI`, `TIOCLINUX`,
+   `AF_UNIX`, `AF_INET`, `AF_INET6`; only stream, datagram and, for `AF_UNIX`,
+   seqpacket types; IP protocol 0, TCP or UDP), `socketpair` (`AF_UNIX` only,
+   same types), `ioctl` (refuse `TIOCSTI`, `TIOCLINUX`,
    `TIOCCONS`).
 4. The allowlist, split into chunks so every jump offset fits in 8 bits.
 5. Default action: `EPERM` (or kill, if the policy says so).
@@ -123,6 +130,11 @@ someone adds it. `memfd_create` is on the allowlist only when `exec_writable`
 is set: a memfd can be filled and executed, and neither `noexec` nor Landlock
 sees that.
 
+Asking the kernel for an odd family or protocol can load a module for it
+(AF_KCM, AF_QIPCRTR, SCTP, DCCP), so the filter refuses them before the kernel
+sees the call. An earlier version checked `socket` but allowed `socketpair`
+with any family, which reached the kernel's protocol code.
+
 The strict profile removes sockets and `fork`/`vfork`, and `clone` must carry
 `CLONE_THREAD`.
 
@@ -131,16 +143,38 @@ syscall number against a model of the policy.
 
 ### Landlock
 
-Rules are built per grant (read, write, device, look) and cover every access
-right known to the detected ABI. They are applied inside the new root. When the
+Rules are built per grant (read, write, device, look, list) and cover every
+access right known to the detected ABI. They are applied inside the new root.
+Three points follow from how Landlock works:
+
+- A right granted on a directory applies to everything below it. The rule that
+  lets the program write `/tmp` therefore also covers a read-only bind below
+  `/tmp`. The mount flags still make it read-only, but Landlock cannot say so a
+  second time. The same holds for execute: Landlock grants it where a bind rule
+  does.
+- `/` has a list-only rule (read directory, not read file), so `ls /` works.
+  Because the rule applies to every directory below the root, it shows names
+  only, and the new root holds only what the policy mounted. It is left out
+  when the mount namespace is off (a control), since the root would then be the
+  host's.
+- From ABI 9 the ruleset handles the Unix-socket right and no rule grants it.
+  Connecting to a pathname socket that a process outside the sandbox created
+  fails with `EACCES`, even inside a granted directory. Sockets the sandbox
+  creates itself stay reachable. On older kernels the mount namespace is the
+  only protection, and `explain` warns.
+
+ When the
 policy sets `require.landlock` (the default) and the kernel lacks Landlock, the
 program does not start.
 
 ### Resource limits
 
-If a cgroup v2 directory is delegated to the user and has the `memory` and
-`pids` controllers, bellatrix creates `bellatrix-<pid>-<n>` below it and puts H
-in it before anything else, so every descendant is counted. It reads
+If the user can write to a cgroup v2 directory that has the `memory` and
+`pids` controllers (a systemd-delegated one is not required), bellatrix
+creates `bellatrix-<pid>-<n>` below it and puts H in it before anything else,
+so every descendant is counted. Creating a directory and sweeping stale ones
+happen under one lock, so two runs in the same process cannot remove each
+other's directory; if one still vanishes, H recreates it and rejoins. It reads
 `memory.peak`, `memory.events` and `pids.events` afterwards, so the report says
 whether a limit fired. Otherwise it falls back to `RLIMIT_AS` and
 `RLIMIT_NPROC`, which are weaker: `RLIMIT_NPROC` counts per user, not per

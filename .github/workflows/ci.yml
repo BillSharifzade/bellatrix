@@ -22,21 +22,21 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      # Ubuntu 24.04 runners block unprivileged user namespaces through
-      # AppArmor. Without this step the sandbox tests skip, and say so.
+      # Some runners restrict unprivileged user namespaces through AppArmor.
+      # If they stay restricted, the sandbox tests skip and say so.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Release build
-        run: cargo build --release --all-features
+        run: cargo build --locked --release --all-features
       - name: What this runner supports
         run: ./target/release/bellatrix doctor || true
       - name: Test
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
       - name: Siege
         run: |
           if ./target/release/bellatrix doctor > /dev/null; then

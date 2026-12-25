@@ -1,0 +1,43 @@
+# Testing
+
+```sh
+cargo test --locked
+```
+
+## What is covered
+
+56 unit tests (7 of them property tests, using `proptest`) and the integration tests in `tests/`.
+
+Unit tests:
+
+- the policy parser, including property tests that arbitrary text never panics it and that accepted paths are absolute and clean;
+- the seccomp compiler, checked with a small BPF interpreter, including a property test over every system call number, and tests of the socket and `socketpair` argument checks;
+- the Landlock rules, the root builder (including a threaded stress test that swaps a bind source while it is opened), the report and the renderer;
+- every `unsafe` wrapper in `src/sys.rs`, compared with a safe equivalent where one exists.
+
+Integration tests drive the real binary and library:
+
+- exit codes and signals, the rebuilt environment, timeouts that kill the whole tree, output limits;
+- the memory limit with a cgroup, the rlimit fallback, and `require.cgroup`;
+- fail-closed starts: a missing program, working directory or policy path, a bind below `/proc`, a bind source swapped before the mount;
+- binds below `/tmp` (read, write and executable) staying visible with the right access;
+- `ls /`, the hidden cgroup path, `/proc/1` unreadable with Landlock off, and many runs starting at once;
+- the example policies and the CLI;
+- the complete siege (`tests/siege.rs`). Descriptor leaks, bind races, `/proc` exposure, signals to outside processes, children that outlive the timeout, the x32 and 32-bit entries, `socketpair` and the cgroup path must each be proven. The Unix-socket-in-a-bound-directory attempt must be proven when Landlock is at ABI 9 or later.
+
+Run the whole suite with `TMPDIR` unset as well as set: the sandbox mounts its own `/tmp`, and binds below it are a separate case.
+
+## Machines that restrict user namespaces
+
+Some machines and CI runners restrict unprivileged user namespaces. When bellatrix cannot create one, tests that need a sandbox skip and print a message to standard error that shows even when the test passes:
+
+```text
+SKIPPED the_full_siege_contains_everything_and_proves_it: cannot create user namespaces here (...).
+         This test did not check anything. See docs/TESTING.md.
+```
+
+Set `BELLATRIX_REQUIRE_SANDBOX=1` to turn a skip into a failure. The one test that needs a writable cgroup skips visibly when there is none.
+
+## CI
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, clippy with `-D warnings`, a locked release build, `bellatrix doctor` (so the log shows what the runner supports), the tests, and the siege if the runner supports sandboxes. Before testing it sets `kernel.apparmor_restrict_unprivileged_userns=0`, because Ubuntu can restrict user namespaces that way. The workflow passes `actionlint`; it has not been run on GitHub.
