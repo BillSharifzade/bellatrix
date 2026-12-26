@@ -26,6 +26,9 @@ const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEV: u64 = 1 << 15;
 const RESOLVE_UNIX: u64 = 1 << 16;
+/// The first ABI with [`RESOLVE_UNIX`]. Below it the seccomp filter keeps Unix
+/// sockets from outside out of reach, see [`crate::seccomp::UnixSockets`].
+pub const UNIX_SOCKET_ABI: u32 = 9;
 
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
@@ -73,7 +76,7 @@ pub fn handled_fs(abi: u32) -> u64 {
     // Handled but never granted: connecting to a pathname Unix socket that a
     // process outside the sandbox created is refused, even inside a granted
     // directory.
-    if abi >= 9 {
+    if abi >= UNIX_SOCKET_ABI {
         m |= RESOLVE_UNIX;
     }
     m

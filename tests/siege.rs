@@ -79,16 +79,14 @@ fn the_full_siege_contains_everything_and_proves_it() {
         assert_eq!(control.disabled, row.defenders);
     }
 
-    // Landlock can refuse connections to a Unix socket inside a granted
-    // directory from ABI 9 on. Before that, the attempt cannot be proven.
+    // Landlock refuses connections to a Unix socket inside a granted directory
+    // from ABI 9 on, and the filter does before that. Both must hold.
     let bound = report
         .rows
         .iter()
         .find(|r| r.name == "net-unix-bound")
         .expect("net-unix-bound is missing");
-    if report.landlock_abi.is_some_and(|abi| abi >= 9) {
-        assert_eq!(bound.verdict, Verdict::Proven, "{bound:?}");
-    }
+    assert_eq!(bound.verdict, Verdict::Proven, "{bound:?}");
 
     // The 32-bit and x32 entries are stopped by the filter killing the process,
     // not by an error the program could ignore.

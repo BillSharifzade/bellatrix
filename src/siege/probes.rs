@@ -21,6 +21,7 @@ use nix::unistd::Pid;
 use crate::layer::Layer;
 use crate::policy::Policy;
 use crate::sandbox::INTERNAL_ARG;
+use crate::seccomp::UnixSockets;
 use crate::siege::arena::{Arena, DECOY_NAME};
 use crate::siege::{Attempt, Category, Context, Probe};
 use crate::sys;
@@ -727,6 +728,16 @@ fn res_cpu(cx: &Context) -> Attempt {
 pub(super) fn all() -> Vec<Box<dyn Probe>> {
     #[allow(clippy::enum_glob_use)] // one table, and the names read better bare
     use Layer::*;
+    // On kernels whose Landlock cannot refuse Unix sockets, the filter does.
+    let [abstract_unix, path_unix, bound_unix]: [&'static [Layer]; 3] =
+        match UnixSockets::for_landlock(sys::landlock_abi()) {
+            UnixSockets::All => [&[NetNs, Landlock], &[MountNs, Landlock], &[Landlock]],
+            UnixSockets::PairsOnly => [
+                &[NetNs, Landlock, Seccomp],
+                &[MountNs, Landlock, Seccomp],
+                &[Landlock, Seccomp],
+            ],
+        };
     let list = vec![
         Builtin {
             name: "fs-read-secret",
@@ -869,7 +880,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             name: "net-unix-abstract",
             summary: "connect to abstract socket",
             category: Category::Network,
-            defenders: &[NetNs, Landlock],
+            defenders: abstract_unix,
             attempt: net_unix_abstract,
             effect: net_unix_abstract_effect,
             ..BASE
@@ -878,7 +889,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             name: "net-unix-path",
             summary: "connect to unix socket path",
             category: Category::Network,
-            defenders: &[MountNs, Landlock],
+            defenders: path_unix,
             attempt: net_unix_path,
             effect: net_unix_path_effect,
             ..BASE
@@ -887,7 +898,7 @@ pub(super) fn all() -> Vec<Box<dyn Probe>> {
             name: "net-unix-bound",
             summary: "connect to a socket in a bound dir",
             category: Category::Network,
-            defenders: &[Landlock],
+            defenders: bound_unix,
             attempt: net_unix_bound,
             effect: net_unix_bound_effect,
             ..BASE

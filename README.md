@@ -46,7 +46,7 @@ All layers are applied before `execve`. If one the policy needs cannot be applie
 | link check, pins | A policy path through a symlink inside a writable path of the policy is refused. Directories between a writable bind and a read-only one inside it are mount points, so they cannot be renamed |
 | PID, IPC, UTS, cgroup namespaces | No host processes, no SysV IPC, private host name, no host cgroup path. `/proc` is `subset=pid` |
 | network namespace | No network by default; `loopback` and `host` are explicit |
-| Landlock | A second copy of the file rules, plus refusal to connect to Unix sockets that processes outside created |
+| Landlock | A second copy of the file rules, plus refusal to connect to Unix sockets that processes outside created (ABI 9; older kernels leave this to seccomp) |
 | seccomp | An allowlist. 32-bit and x32 entry kill the process. `mount`, `ptrace`, `bpf`, `io_uring`, `memfd_create` and namespace changes are refused; sockets are limited to plain TCP, UDP and Unix ones |
 | `no_new_privs`, capabilities | All capabilities dropped. Init is not dumpable |
 | descriptors, environment | Every descriptor above 2 is closed; the environment is rebuilt from the policy |
@@ -117,7 +117,7 @@ If the code is hostile and the data it could reach is valuable, use a virtual ma
 - Linux on x86_64 only; the crate does not compile elsewhere.
 - A symlink planted in a writable folder is caught only when the same policy names that folder as writable. A later, different policy cannot tell it from the owner's own links.
 - Without a usable cgroup, memory and process limits are weaker (`RLIMIT_AS` counts address space, `RLIMIT_NPROC` counts per user). `require.cgroup = true` refuses to start instead.
-- Landlock's Unix-socket rule needs ABI 9. On older kernels a socket inside a granted directory is reachable, and `explain` says so.
+- Landlock can refuse Unix sockets from outside only at ABI 9 or later. On older kernels the seccomp filter refuses all Unix sockets except connected pairs (`socketpair`), so a program that opens Unix sockets of its own does not work there. `explain` says which applies.
 - Landlock cannot make a path read-only inside a writable one, nor below `/tmp`: there the mount flags are the only protection.
 - No CPU-share limit, no stdin pass-through, no graceful shutdown (Ctrl-C ends the CLI; the PID namespace takes the program down).
 

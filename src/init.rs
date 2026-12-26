@@ -34,7 +34,7 @@ use crate::landlock;
 use crate::layer::{Layer, LayerState};
 use crate::proto::{Backend, CONFIG_FD, Event, InitConfig, MAX_CONFIG, STATUS_FD};
 use crate::rootfs::{self, BuildInput};
-use crate::seccomp;
+use crate::seccomp::{self, UnixSockets};
 use crate::sys::{self, Fork};
 
 static STATUS: OnceLock<OwnedFd> = OnceLock::new();
@@ -599,15 +599,20 @@ fn program(ctx: &Ctx) -> Result<(), SetupError> {
     if ctx.off(Layer::Seccomp) {
         ctx.layer(Layer::Seccomp, LayerState::Disabled, "");
     } else {
-        let prog = seccomp::compile(&p.seccomp, p.filesystem.exec_writable);
+        let unix = UnixSockets::for_landlock(sys::landlock_abi());
+        let prog = seccomp::compile(&p.seccomp, p.filesystem.exec_writable, unix);
         sys::seccomp_install(prog.instructions()).map_err(SetupError::from(Layer::Seccomp))?;
         ctx.layer(
             Layer::Seccomp,
             LayerState::Active,
             format!(
-                "{:?}, {} syscalls allowed",
+                "{:?}, {} syscalls allowed{}",
                 p.seccomp.profile,
-                prog.allowed_count()
+                prog.allowed_count(),
+                match unix {
+                    UnixSockets::All => "",
+                    UnixSockets::PairsOnly => ", Unix sockets only as pairs",
+                }
             ),
         );
     }

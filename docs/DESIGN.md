@@ -160,7 +160,8 @@ loaded with `prctl`. Checks run in this order:
    `AF_UNIX`, `AF_INET`, `AF_INET6`; only stream, datagram and, for `AF_UNIX`,
    seqpacket types; IP protocol 0, TCP or UDP), `socketpair` (`AF_UNIX` only,
    same types), `ioctl` (refuse `TIOCSTI`, `TIOCLINUX`,
-   `TIOCCONS`).
+   `TIOCCONS`). When Landlock is older than ABI 9, `AF_UNIX` is refused in
+   `socket`, and in `socketpair` for datagrams, with `EACCES`.
 4. The allowlist, split into chunks so every jump offset fits in 8 bits.
 5. Default action: `EPERM` (or kill, if the policy says so).
 
@@ -184,7 +185,7 @@ syscall number against a model of the policy.
 
 Rules are built per grant (read, write, device, look, list) and cover every
 access right known to the detected ABI. They are applied inside the new root.
-Three points follow from how Landlock works:
+Four points follow from how Landlock works:
 
 - A right granted on a directory applies to everything below it. The rule that
   lets the program write `/tmp` therefore also covers a read-only bind below
@@ -199,12 +200,17 @@ Three points follow from how Landlock works:
 - From ABI 9 the ruleset handles the Unix-socket right and no rule grants it.
   Connecting to a pathname socket that a process outside the sandbox created
   fails with `EACCES`, even inside a granted directory. Sockets the sandbox
-  creates itself stay reachable. On older kernels the mount namespace is the
-  only protection, and `explain` warns.
+  creates itself stay reachable.
+- On older kernels Landlock cannot refuse these sockets, and seccomp cannot
+  read the path, so the filter refuses every Unix socket except connected stream
+  and seqpacket pairs. Those can never be pointed elsewhere (`connect` answers
+  `EISCONN`), while a datagram pair can, with `connect` or `sendto`. The filter
+  answers `EACCES` even when the policy kills on violations, because libc tries
+  a Unix socket when a program looks up a user name. An earlier version only
+  warned; the first siege on a kernel with ABI 8 reported the escape.
 
- When the
-policy sets `require.landlock` (the default) and the kernel lacks Landlock, the
-program does not start.
+When the policy sets `require.landlock` (the default) and the kernel lacks
+Landlock, the program does not start.
 
 ### Resource limits
 

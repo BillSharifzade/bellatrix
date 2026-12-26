@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use libc::sock_filter;
 
+use crate::landlock::UNIX_SOCKET_ABI;
 use crate::policy::{Profile, Seccomp, Violation};
 use tables::{BASE, EXTRA, FORKS, NET, SPECIAL};
 
@@ -69,6 +70,29 @@ fn stmt(code: u16, k: u32) -> sock_filter {
 
 fn jump(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
     sock_filter { code, jt, jf, k }
+}
+
+/// Which Unix sockets the filter lets a program make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnixSockets {
+    /// Every ordinary kind. Landlock refuses the ones that processes outside
+    /// the sandbox created, so the program can only reach its own.
+    All,
+    /// Connected stream and seqpacket pairs, for kernels whose Landlock cannot
+    /// do that. Such a pair can never be pointed at another socket. A datagram
+    /// pair can, with `connect` or `sendto`, so it is refused as well.
+    PairsOnly,
+}
+
+impl UnixSockets {
+    /// The rule for a kernel with this Landlock ABI, if any.
+    pub fn for_landlock(abi: Option<u32>) -> Self {
+        if abi.is_some_and(|abi| abi >= UNIX_SOCKET_ABI) {
+            Self::All
+        } else {
+            Self::PairsOnly
+        }
+    }
 }
 
 /// A compiled filter.
@@ -128,14 +152,24 @@ pub fn allowed_names(policy: &Seccomp, exec_writable: bool) -> BTreeSet<&'static
     set
 }
 
+/// Whether the policy lets the program call `socket` at all. The strict
+/// profile has no sockets unless `allow` names it.
+pub fn allows_socket(policy: &Seccomp) -> bool {
+    let named = |list: &[String]| list.iter().any(|n| n == "socket");
+    (policy.profile == Profile::Standard || named(&policy.allow)) && !named(&policy.deny)
+}
+
 /// Compiles the policy to a BPF program.
-pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
+pub fn compile(policy: &Seccomp, exec_writable: bool, unix: UnixSockets) -> Program {
     let names = allowed_names(policy, exec_writable);
     let denied = |n: &str| policy.deny.iter().any(|d| d == n);
     let default_ret = match policy.on_violation {
         Violation::Errno => RET_ERRNO | libc::EPERM as u32,
         Violation::Kill => RET_KILL_PROCESS,
     };
+    // What Landlock answers on newer kernels. Never a kill: libc itself tries a
+    // Unix socket when a program looks up a user name.
+    let unix_ret = RET_ERRNO | libc::EACCES as u32;
 
     let mut nrs: Vec<u32> = [BASE, NET, FORKS, EXTRA]
         .into_iter()
@@ -198,12 +232,18 @@ pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
     // socket: local and IP sockets only, of the plain stream and datagram
     // kinds. Other families, raw and packet sockets, and protocol numbers such
     // as SCTP or DCCP are refused: asking for them makes the kernel try to load
-    // a module for the protocol. The strict profile has no sockets.
-    let socket_wanted =
-        policy.profile == Profile::Standard || policy.allow.iter().any(|a| a == "socket");
-    if socket_wanted && !denied("socket") {
+    // a module for the protocol.
+    if allows_socket(policy) {
         let d = default_ret;
-        let body = [
+        let mut body = Vec::new();
+        if unix == UnixSockets::PairsOnly {
+            body.extend([
+                stmt(BPF_LD_W_ABS, off_arg_lo(0)),
+                jump(BPF_JEQ_K, AF_UNIX, 0, 1),
+                stmt(BPF_RET_K, unix_ret),
+            ]);
+        }
+        body.extend([
             stmt(BPF_LD_W_ABS, off_arg_lo(0)),      // 0
             jump(BPF_JEQ_K, AF_UNIX, 3, 0),         // 1 -> 5
             jump(BPF_JEQ_K, AF_INET, 8, 0),         // 2 -> 11
@@ -226,12 +266,16 @@ pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
             jump(BPF_JEQ_K, IPPROTO_UDP, 1, 0),     // 19 -> 21
             stmt(BPF_RET_K, d),                     // 20
             stmt(BPF_RET_K, RET_ALLOW),             // 21
-        ];
+        ]);
         push_block(&mut p, nr_of("socket"), &body);
     }
     // socketpair makes sockets too, so it gets the same care: local ones only.
     if names.contains("socketpair") {
         let d = default_ret;
+        let datagram = match unix {
+            UnixSockets::All => RET_ALLOW,
+            UnixSockets::PairsOnly => unix_ret,
+        };
         let body = [
             stmt(BPF_LD_W_ABS, off_arg_lo(0)),     // 0
             jump(BPF_JEQ_K, AF_UNIX, 1, 0),        // 1 -> 3
@@ -239,10 +283,11 @@ pub fn compile(policy: &Seccomp, exec_writable: bool) -> Program {
             stmt(BPF_LD_W_ABS, off_arg_lo(1)),     // 3
             stmt(BPF_AND_K, SOCK_TYPE_MASK),       // 4
             jump(BPF_JEQ_K, SOCK_STREAM, 3, 0),    // 5 -> 9
-            jump(BPF_JEQ_K, SOCK_DGRAM, 2, 0),     // 6 -> 9
+            jump(BPF_JEQ_K, SOCK_DGRAM, 3, 0),     // 6 -> 10
             jump(BPF_JEQ_K, SOCK_SEQPACKET, 1, 0), // 7 -> 9
             stmt(BPF_RET_K, d),                    // 8
             stmt(BPF_RET_K, RET_ALLOW),            // 9
+            stmt(BPF_RET_K, datagram),             // 10
         ];
         push_block(&mut p, nr_of("socketpair"), &body);
     }
@@ -339,7 +384,7 @@ mod tests {
 
     #[test]
     fn allows_the_basics_and_denies_the_dangerous() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         for nr in [
             libc::SYS_read,
             libc::SYS_write,
@@ -368,7 +413,7 @@ mod tests {
 
     #[test]
     fn foreign_architectures_and_x32_are_killed() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         // i386 and aarch64 audit arch values.
         for arch in [0x4000_0003u32, 0xC000_00B7, 0, u32::MAX] {
             assert_eq!(
@@ -392,7 +437,7 @@ mod tests {
 
     #[test]
     fn clone_refuses_namespaces_even_with_high_bits_set() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         let plain = 0x0000_0011u64 | 0x0100_0000; // SIGCHLD | CLONE_SETTLS-ish
         assert_eq!(
             verdict(&p, libc::SYS_clone, [plain, 0, 0, 0, 0, 0]),
@@ -430,7 +475,7 @@ mod tests {
 
     #[test]
     fn socket_domains_are_limited() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         for ok in [1u64, 2, 10] {
             assert_eq!(
                 verdict(&p, libc::SYS_socket, [ok, 1, 0, 0, 0, 0]),
@@ -448,7 +493,7 @@ mod tests {
 
     #[test]
     fn socket_types_and_protocols_are_limited() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         let flags = 0o2_004_000u64; // SOCK_CLOEXEC | SOCK_NONBLOCK
         let call = |domain: u64, ty: u64, proto: u64| {
             verdict(&p, libc::SYS_socket, [domain, ty, proto, 0, 0, 0])
@@ -494,7 +539,7 @@ mod tests {
 
     #[test]
     fn socketpair_is_for_unix_sockets_only() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         let call =
             |domain: u64, ty: u64| verdict(&p, libc::SYS_socketpair, [domain, ty, 0, 0, 0, 0]);
         for t in [1u64, 2, 5, 1 | 0o2_004_000] {
@@ -512,6 +557,7 @@ mod tests {
                 ..Seccomp::default()
             },
             false,
+            UnixSockets::All,
         );
         assert_eq!(
             verdict(&strict, libc::SYS_socketpair, [1, 1, 0, 0, 0, 0]),
@@ -520,8 +566,59 @@ mod tests {
     }
 
     #[test]
+    fn the_landlock_version_decides_about_unix_sockets() {
+        assert_eq!(UnixSockets::for_landlock(None), UnixSockets::PairsOnly);
+        assert_eq!(UnixSockets::for_landlock(Some(8)), UnixSockets::PairsOnly);
+        assert_eq!(UnixSockets::for_landlock(Some(9)), UnixSockets::All);
+        assert_eq!(UnixSockets::for_landlock(Some(12)), UnixSockets::All);
+    }
+
+    /// Where Landlock cannot tell the sockets apart, nothing that could reach
+    /// a socket file gets through, whatever the policy says about violations.
+    #[test]
+    fn only_connected_pairs_remain_without_landlocks_help() {
+        let flags = 0o2_004_000u64;
+        let eacces = RET_ERRNO | libc::EACCES as u32;
+        for on_violation in [Violation::Errno, Violation::Kill] {
+            let policy = Seccomp {
+                on_violation,
+                ..Seccomp::default()
+            };
+            let all = compile(&policy, false, UnixSockets::All);
+            let pairs = compile(&policy, false, UnixSockets::PairsOnly);
+            for ty in [1u64, 2, 5, 3] {
+                for ty in [ty, ty | flags] {
+                    let args = [1, ty, 0, 0, 0, 0];
+                    assert_eq!(verdict(&pairs, libc::SYS_socket, args), eacces, "{ty}");
+                }
+            }
+            for (ty, want) in [(1u64, RET_ALLOW), (5, RET_ALLOW), (2, eacces)] {
+                for ty in [ty, ty | flags] {
+                    let args = [1, ty, 0, 0, 0, 0];
+                    assert_eq!(verdict(&pairs, libc::SYS_socketpair, args), want, "{ty}");
+                }
+            }
+            // Every other family is treated as before.
+            for domain in [0u64, 2, 3, 10, 16, 17, 38, 40] {
+                for ty in 0..7 {
+                    for proto in [0u64, 6, 17, 132] {
+                        let args = [domain, ty, proto, 0, 0, 0];
+                        for nr in [libc::SYS_socket, libc::SYS_socketpair] {
+                            assert_eq!(
+                                verdict(&pairs, nr, args),
+                                verdict(&all, nr, args),
+                                "{nr} {args:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ioctl_blocks_terminal_injection_only() {
-        let p = compile(&Seccomp::default(), false);
+        let p = compile(&Seccomp::default(), false, UnixSockets::All);
         assert_eq!(
             verdict(&p, libc::SYS_ioctl, [0, 0x5413, 0, 0, 0, 0]),
             RET_ALLOW
@@ -542,6 +639,7 @@ mod tests {
                 ..Seccomp::default()
             },
             false,
+            UnixSockets::All,
         );
         assert_eq!(verdict(&p, libc::SYS_socket, [1, 1, 0, 0, 0, 0]), EPERM_RET);
         assert_eq!(verdict(&p, libc::SYS_connect, [0; 6]), EPERM_RET);
@@ -571,6 +669,7 @@ mod tests {
                 ..Seccomp::default()
             },
             false,
+            UnixSockets::All,
         );
         assert_eq!(verdict(&p, libc::SYS_ptrace, [0; 6]), RET_ALLOW);
         assert_eq!(verdict(&p, libc::SYS_uname, [0; 6]), RET_KILL_PROCESS);
@@ -583,13 +682,19 @@ mod tests {
 
     #[test]
     fn every_jump_stays_inside_the_program() {
-        for profile in [Profile::Standard, Profile::Strict] {
+        for (profile, unix) in [
+            (Profile::Standard, UnixSockets::All),
+            (Profile::Standard, UnixSockets::PairsOnly),
+            (Profile::Strict, UnixSockets::All),
+            (Profile::Strict, UnixSockets::PairsOnly),
+        ] {
             let p = compile(
                 &Seccomp {
                     profile,
                     ..Seccomp::default()
                 },
                 false,
+                unix,
             );
             let n = p.instructions().len();
             assert!(n < 4096);
@@ -612,8 +717,8 @@ mod tests {
 
     #[test]
     fn memfd_create_follows_exec_writable() {
-        let off = compile(&Seccomp::default(), false);
-        let on = compile(&Seccomp::default(), true);
+        let off = compile(&Seccomp::default(), false, UnixSockets::All);
+        let on = compile(&Seccomp::default(), true, UnixSockets::All);
         assert_eq!(verdict(&off, libc::SYS_memfd_create, [0; 6]), EPERM_RET);
         assert_eq!(verdict(&on, libc::SYS_memfd_create, [0; 6]), RET_ALLOW);
         let allowed = compile(
@@ -622,6 +727,7 @@ mod tests {
                 ..Seccomp::default()
             },
             false,
+            UnixSockets::All,
         );
         assert_eq!(verdict(&allowed, libc::SYS_memfd_create, [0; 6]), RET_ALLOW);
     }
@@ -641,7 +747,7 @@ mod tests {
                 profile: if strict { Profile::Strict } else { Profile::Standard },
                 ..Seccomp::default()
             };
-            let p = compile(&policy, false);
+            let p = compile(&policy, false, UnixSockets::All);
             let names = allowed_names(&policy, false);
             let known: std::collections::HashMap<u32, &str> = [BASE, NET, FORKS, SPECIAL, EXTRA]
                 .into_iter().flatten().map(|(n, nr)| (*nr as u32, *n)).collect();
@@ -664,7 +770,7 @@ mod tests {
 
         #[test]
         fn x32_and_foreign_arch_always_die(nr in any::<u32>(), arch in any::<u32>(), a0 in any::<u64>()) {
-            let p = compile(&Seccomp::default(), false);
+            let p = compile(&Seccomp::default(), false, UnixSockets::All);
             let got = run(p.instructions(), arch, nr, [a0; 6]);
             if arch != AUDIT_ARCH_X86_64 || nr >= X32_BIT {
                 prop_assert_eq!(got, RET_KILL_PROCESS);
