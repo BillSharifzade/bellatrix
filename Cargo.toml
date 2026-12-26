@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "Rootless Linux sandbox for untrusted programs, with a built-in escape test suite"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/BillSharifzade/bellatrix"
 readme = "README.md"
 keywords = ["sandbox", "seccomp", "landlock", "namespaces", "security"]
 categories = ["os::linux-apis", "command-line-utilities"]
